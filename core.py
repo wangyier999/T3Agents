@@ -2683,6 +2683,52 @@ registry = RegistryStore()
 ORCHESTRATE_MARKER = "[t3agents-orchestrate]"
 
 
+_PLUGIN_CTX: Any = None
+
+
+def set_plugin_context(ctx: Any) -> None:
+    """Remember the host PluginContext (set from ``register(ctx)``) so session helpers below can
+    read the calling session's cwd through the public ``ctx.session_cwd()`` plugin API."""
+    global _PLUGIN_CTX
+    _PLUGIN_CTX = ctx
+
+
+def _hermes_install_root() -> Path | None:
+    """Locate the running Hermes package root through the stdlib finder (no Hermes core imports)."""
+    try:
+        import importlib.util
+
+        spec = importlib.util.find_spec("hermes_cli")
+        if spec and spec.origin:
+            return Path(spec.origin).resolve().parent.parent
+    except Exception:
+        pass
+    return None
+
+
+def _is_hermes_install_tree(path: str | Path) -> bool:
+    """True when *path* is the Hermes install root or sits inside it (MSIX package / install tree)."""
+    try:
+        raw = str(path).strip()
+        if not raw:
+            return False
+        p = Path(os.path.expandvars(os.path.expanduser(raw))).resolve()
+    except Exception:
+        return False
+    norm = normalize_path(str(p))
+    if not norm:
+        return False
+    if "/windowsapps/" in norm and "hermes" in norm:
+        return True
+    root = _hermes_install_root()
+    if root is not None:
+        try:
+            return p == root or root in p.parents
+        except Exception:
+            return False
+    return False
+
+
 def _is_unsuitable_workspace(path: str | None) -> bool:
     """Return True if path is empty, inside Hermes MSIX install tree, or T3's scratch dir."""
     if not path or not str(path).strip():
@@ -2695,16 +2741,7 @@ def _is_unsuitable_workspace(path: str | None) -> bool:
         return True
     if norm.endswith("/.t3/scratch") or "/.t3/scratch/" in norm:
         return True
-    if "/windowsapps/" in norm and "hermes" in norm:
-        return True
-    try:
-        from agent.runtime_cwd import _is_install_tree  # type: ignore
-
-        if _is_install_tree(Path(os.path.expandvars(os.path.expanduser(s)))):
-            return True
-    except Exception:
-        pass
-    return False
+    return _is_hermes_install_tree(s)
 
 
 def current_hermes_session_id() -> str | None:
@@ -2725,22 +2762,14 @@ def current_hermes_session_id() -> str | None:
             return skey
     except Exception:
         pass
-    try:
-        from hermes_cli.plugin_session import session_key  # type: ignore
-
-        skey = (session_key() or "").strip()
-        if skey:
-            return skey
-    except Exception:
-        pass
     return None
 
 
 def _current_hermes_session_key() -> str | None:
     try:
-        from hermes_cli.plugin_session import session_key  # type: ignore
+        from gateway.session_context import get_session_env  # type: ignore
 
-        skey = (session_key() or "").strip()
+        skey = (get_session_env("HERMES_SESSION_KEY", "") or "").strip()
         if skey:
             return skey
     except Exception:
@@ -2888,14 +2917,28 @@ def _config_terminal_cwd(hermes_home: Path) -> str | None:
 
 
 def _runtime_session_cwd() -> str | None:
-    try:
-        from hermes_cli.plugin_session import session_cwd  # type: ignore
+    """The calling session's working directory, read only through public plugin surfaces.
 
-        val = (session_cwd() or "").strip()
-        if val and not _is_unsuitable_workspace(val):
-            return os.path.expandvars(os.path.expanduser(val))
-    except Exception:
-        pass
+    Inside a plugin turn ``ctx.session_cwd()`` is the documented API for "the calling session's
+    recorded cwd, never the gateway's own". Outside one (e.g. the dashboard backend process, where
+    no PluginContext exists) fall back to the configured ``TERMINAL_CWD`` — the same value the
+    gateway's session helper ends on, and what a bare ``session_cwd()`` would return without a
+    session scope. Install-tree / scratch paths are rejected by the caller via
+    ``_is_unsuitable_workspace``.
+    """
+    val = ""
+    ctx = _PLUGIN_CTX
+    if ctx is not None:
+        try:
+            getter = getattr(ctx, "session_cwd", None)
+            if callable(getter):
+                val = (getter() or "").strip()
+        except Exception:
+            val = ""
+    if not val:
+        val = (os.environ.get("TERMINAL_CWD", "") or "").strip()
+    if val and not _is_unsuitable_workspace(val):
+        return os.path.expandvars(os.path.expanduser(val))
     return None
 
 

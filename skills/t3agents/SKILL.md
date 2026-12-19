@@ -1,7 +1,7 @@
 ---
 name: t3agents
 description: "Use when dispatching, configuring, messaging, or reading local T3 Code CLI sub-agents (@t3-<abbr> / @t3:<alias>) via t3agents."
-version: 0.9.2
+version: 0.9.3
 author: Hermes Agent Community
 license: MIT
 platforms: [windows, linux, macos]

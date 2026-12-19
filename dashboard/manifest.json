@@ -1,8 +1,8 @@
 {
   "name": "t3agents",
   "label": "T3Agents",
-  "description": "T3Agents — 本地 T3 Code CLI 子 Agent 管理与对话面板：@t3 / @t3-<abbr> 缩写点名、模型与思考等级调整、内联卡片与原地抽屉调度",
-  "version": "0.9.2",
+  "description": "Manage locally installed third-party coding agents in Hermes via T3 Code CLI—with per-task model/thinking control, Mention/Archive/View quick actions, and read-only Distill back into Memory and Skills.",
+  "version": "0.9.3",
   "icon": "Bot",
   "tab": {
     "hidden": true

@@ -1,9 +1,18 @@
 name: t3agents
 label: T3Agents
 kind: standalone
-version: 0.9.2
-description: T3Agents — 本地 T3 Code CLI 子 Agent 管理插件，在主对话中通过 @t3 / @t3-<abbr> 缩写点名、斜杠命令、右下角入口、内联卡片与原地抽屉调度本地三方 CLI Agent（Pi / Claude Code / Codex / Antigravity 等），启动时自动检测本机已安装 CLI 并在本地 T3 Code 中自动启用，并支持模型与思考等级调整
-author: Hermes Agent Community
+version: 0.9.3
+description: "Bridge Hermes Agent to locally installed third-party coding agents (Pi, Antigravity, Claude Code, Codex, OpenCode, and more) powered by the local T3 Code CLI, with live model/thinking control, native Desktop UI, zero manual MCP setup, and one-click distillation back into Hermes Memory and Skills."
+author: wangyier999
 license: MIT
-
-api: plugin_api.py
+homepage: https://github.com/wangyier999/T3Agents
+requires_hermes: ">=1.0.0"
+tags: [t3, t3-code, subagents, cli, desktop]
+provides_tools:
+  - local_t3_cleanup
+  - local_t3_configure
+  - local_t3_dispatch
+  - local_t3_list
+  - local_t3_providers
+  - local_t3_read
+  - local_t3_send

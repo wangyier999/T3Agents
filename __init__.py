@@ -34,11 +34,12 @@ from .core import (
     resolve_agent_provider,
     resolve_dispatch_selection,
     resolve_session_workspace,
+    set_plugin_context,
     thread_web_url,
     options_to_dict,
 )
 
-version = "0.9.2"
+version = "0.9.3"
 _TOOLSET = "t3_local"
 _MISSING = object()
 _PLUGIN_CTX: Any = None
@@ -975,6 +976,10 @@ def register(ctx) -> None:
     """Register all 7 local T3 tools, the t3agents skill, and /t3 / /t3-<abbr> slash commands."""
     global _PLUGIN_CTX
     _PLUGIN_CTX = ctx
+    try:
+        set_plugin_context(ctx)
+    except Exception:
+        pass
     for name, (handler, description, properties, required) in _TOOLS.items():
         parameters: dict[str, Any] = {"type": "object", "properties": properties}
         if required:

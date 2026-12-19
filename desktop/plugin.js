@@ -241,7 +241,7 @@ const T3L_CSS = `
 .t3l-row-actions {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   flex-shrink: 0;
   opacity: 0.78;
   transition: opacity 130ms ease;
@@ -313,6 +313,13 @@ const T3L_CSS = `
 .t3l-btn-accent:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+.t3l-row-actions .t3l-row-action {
+  padding: 2px 7px;
+  min-height: 20px;
+  font-size: 10.5px;
+  line-height: 1.35;
+  white-space: nowrap;
 }
 
 .t3l-btn-primary {
@@ -1745,6 +1752,21 @@ const storeActions = {
     } else {
       fill()
     }
+  },
+  async archiveThread(threadId) {
+    if (!threadId) return null
+    const res = await api('/thread/archive', {
+      method: 'POST',
+      body: JSON.stringify({ threadId }),
+    })
+    const stack = storeState.drawerStack || []
+    if (stack.includes(threadId)) {
+      setStore({ drawerStack: stack.filter(id => id !== threadId) })
+    }
+    notify('success', '已归档该 T3Agents')
+    await refreshThreads({ force: true })
+    await refreshMeta()
+    return res
   },
   async archiveExpired(olderThanDays) {
     const days = olderThanDays === 30 ? 30 : 7
@@ -3359,7 +3381,6 @@ function ThreadDetail({
   onOpenThread,
   onSwitchThread,
   onClose,
-  onArchived,
 }) {
   const snap = useStore()
   const [data, setData] = useState(null)
@@ -3530,24 +3551,6 @@ function ThreadDetail({
       refreshThreads({ force: true })
     } catch (e) {
       notify('error', `停止失败: ${e?.message || e}`)
-    } finally {
-      setBusyAction(false)
-    }
-  }
-
-  const handleArchive = async () => {
-    if (busyAction) return
-    setBusyAction(true)
-    try {
-      await api('/thread/archive', {
-        method: 'POST',
-        body: JSON.stringify({ threadId }),
-      })
-      notify('success', '已归档该 T3Agents')
-      await refreshThreads({ force: true })
-      onArchived?.(threadId)
-    } catch (e) {
-      notify('error', `归档失败: ${e?.message || e}`)
     } finally {
       setBusyAction(false)
     }
@@ -3812,14 +3815,6 @@ function ThreadDetail({
                     children: jsx(Codicon, { name: 'link-external' }),
                   })
                 : null,
-              jsx('button', {
-                type: 'button',
-                onClick: handleArchive,
-                disabled: busyAction,
-                title: '归档此线程',
-                className: 't3l-icon-btn',
-                children: jsx(Codicon, { name: 'archive' }),
-              }),
               onClose
                 ? jsx('button', {
                     type: 'button',
@@ -3948,7 +3943,7 @@ function ThreadDetail({
                     boundToSession: isBound,
                   }),
                 className: 't3l-btn-soft',
-                children: '@点名',
+                children: '点名',
               }),
               jsxs('button', {
                 type: 'button',
@@ -4230,6 +4225,8 @@ function ComposerActionButton() {
   const [tab, setTab] = useState('session')
   const [showNew, setShowNew] = useState(false)
   const [cleaning, setCleaning] = useState(false)
+  const [archivingId, setArchivingId] = useState(null)
+  const archivingRef = useRef(null)
 
   const open = snap.composerMenuOpen
   const threads = useMemo(
@@ -4284,6 +4281,20 @@ function ComposerActionButton() {
       notify('error', `清理失败: ${e?.message || e}`)
     } finally {
       setCleaning(false)
+    }
+  }
+
+  const handleArchiveThread = async threadId => {
+    if (!threadId || archivingRef.current) return
+    archivingRef.current = threadId
+    setArchivingId(threadId)
+    try {
+      await storeActions.archiveThread(threadId)
+    } catch (e) {
+      notify('error', `归档失败: ${e?.message || e}`)
+    } finally {
+      archivingRef.current = null
+      setArchivingId(null)
     }
   }
 
@@ -4529,14 +4540,24 @@ function ComposerActionButton() {
                             jsx('button', {
                               type: 'button',
                               onClick: () => storeActions.mentionThread(t),
-                              className: 't3l-btn-accent !py-1 !px-2 !text-[11px]',
-                              title: `插入 @t3:${alias}`,
-                              children: '@复用',
+                              className: 't3l-btn-accent t3l-row-action',
+                              title: `点名 @t3:${alias}（插入主输入框）`,
+                              children: '点名',
+                            }),
+                            jsx('button', {
+                              type: 'button',
+                              onClick: () => handleArchiveThread(t.threadId),
+                              disabled: Boolean(archivingId),
+                              'aria-busy': String(archivingId === t.threadId),
+                              className: 't3l-btn-soft t3l-row-action',
+                              title: archivingId === t.threadId ? '正在归档该线程…' : '归档该线程',
+                              children: '归档',
                             }),
                             jsx('button', {
                               type: 'button',
                               onClick: () => storeActions.openDrawer(t.threadId),
-                              className: 't3l-btn-soft !py-1 !px-2 !text-[11px]',
+                              className: 't3l-btn-soft t3l-row-action',
+                              title: '查看对话',
                               children: '查看',
                             }),
                           ],
@@ -4633,7 +4654,7 @@ function DirectiveCard({ attrs, streaming }) {
               storeActions.mentionThread(live || { threadId, alias, title }),
             disabled: !threadId,
             className: 't3l-btn-soft',
-            children: '@复用',
+            children: '点名',
           }),
         ],
       }),
@@ -4683,7 +4704,6 @@ function ChatDrawerOverlay() {
           onOpenThread: id => storeActions.pushDrawer(id),
           onSwitchThread: id => storeActions.replaceDrawer(id),
           onClose: () => storeActions.closeDrawer(),
-          onArchived: () => storeActions.closeDrawer(),
         }),
       }),
     ],
@@ -5013,7 +5033,6 @@ function T3LocalPage() {
               onBack: () => setHistory(prev => prev.slice(0, -1)),
               onOpenThread: id => setHistory(prev => [...prev, id]),
               onSwitchThread: id => setHistory([id]),
-              onArchived: () => setHistory([]),
             })
           : jsxs('div', {
               className: 'flex-1 flex flex-col items-center justify-center gap-3.5 px-6 text-center',
