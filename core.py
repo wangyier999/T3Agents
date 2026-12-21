@@ -1,20 +1,23 @@
 """Core library for the t3agents Hermes plugin.
 
 Provides:
-- Sync and Async Streamable-HTTP MCP clients for local T3 Code (http://127.0.0.1:3773/mcp)
-  with OAuth bearer auth ($HERMES_HOME/mcp-tokens/T3-code-cli.json), trust_env=False (no proxy),
-  auto-initialize, and transparent session re-initialization on expiry.
-- Thread-safe, atomic JSON registry ($HERMES_HOME/plugin-data/t3agents/registry.json)
-  mapping threadIds <-> short unique aliases (e.g. pi-1), projects, workspace paths,
-  bound Hermes session IDs, and TTL metadata.
-- Structured parser for t3_thread_read(view="activity") splitting user_message,
-  assistant_message, thinking, tool_call, subagent, and other, plus latestAssistantText.
+- Sync and Async Streamable-HTTP MCP clients for the local loopback T3 Code service
+  (default http://127.0.0.1:3773/mcp), trust_env=False (no proxy), auto-initialize, and
+  transparent session re-initialization on expiry.
+- Per-profile persistent state under `$HERMES_HOME/plugin-data/t3agents/` (resolved
+  dynamically from the active Hermes profile; never fixed at import time).
+- Thread-safe, atomic JSON registry mapping threadIds <-> short unique task aliases,
+  projects, workspace paths, bound Hermes session aliases, and TTL metadata.
+- Structured parser / paginated reader for t3_thread_read(view="activity"|"messages").
 """
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import copy
 import glob
+import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -27,9 +30,10 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, urlsplit
 
 
-def _hermes_home() -> Path:
+def _env_fallback_hermes_home() -> Path:
     env = os.environ.get("HERMES_HOME")
     if env:
         return Path(env)
@@ -39,13 +43,94 @@ def _hermes_home() -> Path:
     return Path.home() / ".hermes"
 
 
-HERMES_HOME = _hermes_home()
-MCP_SERVER_NAME = "T3-code-cli"
-TOKEN_FILE = HERMES_HOME / "mcp-tokens" / (MCP_SERVER_NAME + ".json")
-REGISTRY_DIR = HERMES_HOME / "plugin-data" / "t3agents"
-REGISTRY_FILE = REGISTRY_DIR / "registry.json"
-AUTO_TOKEN_FILE = REGISTRY_DIR / "mcp-token.json"
-AUTO_TOKEN_LABEL = "hermes-t3agents-mcp"
+# Per-manager / per-test profile home override. ``None`` means "resolve dynamically".
+_PROFILE_HOME_OVERRIDE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "t3agents_profile_home", default=None
+)
+
+
+def hermes_home() -> Path:
+    """Resolve the active Hermes profile home dynamically (never cached at import time)."""
+    override = _PROFILE_HOME_OVERRIDE.get()
+    if override:
+        return Path(override)
+    try:
+        from hermes_constants import get_hermes_home  # type: ignore
+        return Path(get_hermes_home())
+    except Exception:
+        return _env_fallback_hermes_home()
+
+
+def _hermes_home() -> Path:
+    """Backward-compatible alias for :func:`hermes_home`."""
+    return hermes_home()
+
+
+def set_profile_home(home: str | Path | None):
+    """Bind tool/backend calls to a specific Hermes profile home (returns a reset token)."""
+    if home is None:
+        return _PROFILE_HOME_OVERRIDE.set(None)
+    return _PROFILE_HOME_OVERRIDE.set(str(Path(home)))
+
+
+def reset_profile_home(token) -> None:
+    try:
+        _PROFILE_HOME_OVERRIDE.reset(token)
+    except Exception:
+        pass
+
+
+def profile_key(home: str | Path | None = None) -> str:
+    """Stable short hash identifying a Hermes profile home (no path/username leak)."""
+    target = Path(home) if home else hermes_home()
+    try:
+        from hermes_constants import hermes_home_key  # type: ignore
+        raw = str(hermes_home_key(target.resolve()))
+    except Exception:
+        raw = str(target.resolve())
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
+
+
+def profile_label(home: str | Path | None = None) -> str:
+    """Human-safe profile label: named profile name or 'default' (never a user path)."""
+    target = Path(home) if home else hermes_home()
+    try:
+        from hermes_constants import profile_name_for_home  # type: ignore
+        name = profile_name_for_home(target)
+        if name:
+            return str(name)
+    except Exception:
+        pass
+    try:
+        root = Path(home) if home else hermes_home()
+        if root.parent.name.lower() == "profiles":
+            return root.name
+    except Exception:
+        pass
+    return "default"
+
+
+def registry_dir(home: str | Path | None = None) -> Path:
+    return (Path(home) if home else hermes_home()) / "plugin-data" / "t3agents"
+
+
+def registry_file(home: str | Path | None = None) -> Path:
+    return registry_dir(home) / "registry.json"
+
+
+def auto_token_file(home: str | Path | None = None) -> Path:
+    return registry_dir(home) / "mcp-token.json"
+
+
+def profile_file(home: str | Path | None = None) -> Path:
+    return registry_dir(home) / "profile.json"
+
+
+def browser_pairing_file(home: str | Path | None = None) -> Path:
+    return registry_dir(home) / "browser-pairing.json"
+
+
+AUTO_TOKEN_LABEL_BASE = "hermes-t3agents-mcp"
 AUTO_TOKEN_SUBJECT = "mcp-client"
 AUTO_TOKEN_TTL = "30d"
 AUTO_TOKEN_REFRESH_BUFFER_S = 24 * 3600
@@ -55,25 +140,167 @@ AUTO_TOKEN_SCOPES = (
     "settings:write",
     "source-control:write",
 )
-_TOKEN_LOCK = threading.Lock()
+_TOKEN_LOCKS: dict[str, threading.Lock] = {}
+_TOKEN_LOCKS_GUARD = threading.Lock()
 
-MCP_URL = (os.environ.get("T3AGENTS_MCP_URL") or os.environ.get("T3_LOCAL_MCP_URL") or "http://127.0.0.1:3773/mcp").rstrip("/")
-WEB_BASE_URL = (os.environ.get("T3AGENTS_WEB_URL") or os.environ.get("T3_LOCAL_WEB_URL") or "http://127.0.0.1:3773").rstrip("/")
+_DEFAULT_MCP_URL = "http://127.0.0.1:3773/mcp"
+_DEFAULT_WEB_URL = "http://127.0.0.1:3773"
+URL_CONFIG_ERRORS: dict[str, str] = {}
+
 CLIENT_NAME = "hermes-t3agents"
 DEFAULT_TTL_DAYS = 7
 DEFAULT_PROVIDER_ID = "pi"
 DEFAULT_MODEL_ID = "magpie/group/deepseek-v4.1-flash"
-DEFAULT_RUNTIME_MODE = "full-access"
+DEFAULT_RUNTIME_MODE = "approval-required"
+SAFE_RUNTIME_MODE_PREFERENCE = ("approval-required", "auto-accept-edits", "ask", "default")
+ELEVATED_RUNTIME_MODES = frozenset({"full-access", "unrestricted", "yolo", "full_access"})
 
 
 class T3LocalError(Exception):
-    """Domain error carrying an HTTP-friendly status_code, detail, and optional structured extra."""
+    """Domain error carrying an HTTP-friendly status_code, detail, code, and optional structured extra."""
 
-    def __init__(self, status_code: int, detail: str, extra: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        detail: str,
+        extra: dict[str, Any] | None = None,
+        *,
+        code: str | None = None,
+    ) -> None:
         super().__init__(detail)
         self.status_code = status_code
         self.detail = detail
+        self.code = code
         self.extra: dict[str, Any] = dict(extra) if isinstance(extra, dict) else {}
+        if code and "code" not in self.extra:
+            self.extra["code"] = code
+
+
+def validate_loopback_url(raw: str, *, name: str, allow_path: bool = True) -> str:
+    """Validate and normalize an endpoint URL; only loopback http(s) endpoints are accepted."""
+    value = str(raw or "").strip()
+    if not value:
+        raise T3LocalError(400, f"Invalid {name}: empty URL", code="invalid_endpoint")
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError as exc:
+        raise T3LocalError(400, f"Invalid {name}: {exc}", code="invalid_endpoint") from exc
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise T3LocalError(
+            400,
+            f"Invalid {name}: only http/https loopback URLs are allowed",
+            code="invalid_endpoint",
+        )
+    if parts.username is not None or parts.password is not None:
+        raise T3LocalError(
+            400,
+            f"Invalid {name}: credentials in URLs are not allowed",
+            code="invalid_endpoint",
+        )
+    if parts.query or parts.fragment:
+        raise T3LocalError(
+            400,
+            f"Invalid {name}: query strings and fragments are not allowed",
+            code="invalid_endpoint",
+        )
+    host = (parts.hostname or "").strip().lower()
+    if not host:
+        raise T3LocalError(400, f"Invalid {name}: missing host", code="invalid_endpoint")
+    is_loopback = host == "localhost"
+    if not is_loopback:
+        try:
+            is_loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            is_loopback = False
+    if not is_loopback:
+        raise T3LocalError(
+            400,
+            f"Invalid {name}: only loopback hosts are allowed (127.0.0.0/8, ::1, localhost)",
+            code="invalid_endpoint",
+        )
+    if port is not None and not (1 <= port <= 65535):
+        raise T3LocalError(400, f"Invalid {name}: port out of range", code="invalid_endpoint")
+    host_part = f"[{host}]" if ":" in host else host
+    netloc = f"{host_part}:{port}" if port is not None else host_part
+    path = parts.path or ""
+    if not allow_path:
+        path = ""
+    if len(path) > 1:
+        path = path.rstrip("/")
+    return f"{scheme}://{netloc}{path}"
+
+
+def _resolve_env_endpoint(label: str, names: tuple[str, ...], default: str) -> tuple[str, str | None]:
+    for name in names:
+        raw = os.environ.get(name)
+        if raw is not None and str(raw).strip():
+            try:
+                url = validate_loopback_url(str(raw).strip(), name=name)
+                URL_CONFIG_ERRORS.pop(label, None)
+                return url, None
+            except T3LocalError as exc:
+                URL_CONFIG_ERRORS[label] = exc.detail
+                return default, exc.detail
+    URL_CONFIG_ERRORS.pop(label, None)
+    return default, None
+
+
+def endpoint_config() -> dict[str, Any]:
+    """Resolve loopback endpoint config without raising (for status/disclosure responses)."""
+    mcp_value, mcp_err = _resolve_env_endpoint(
+        "mcp", ("T3AGENTS_MCP_URL", "T3_LOCAL_MCP_URL"), _DEFAULT_MCP_URL
+    )
+    web_value, web_err = _resolve_env_endpoint(
+        "web", ("T3AGENTS_WEB_URL", "T3_LOCAL_WEB_URL"), _DEFAULT_WEB_URL
+    )
+    errors = {k: v for k, v in (("mcp", mcp_err), ("web", web_err)) if v}
+    return {
+        "mcpUrl": mcp_value,
+        "webBaseUrl": web_value,
+        "errors": errors,
+        "configurationError": "; ".join(errors.values()) if errors else None,
+    }
+
+
+def mcp_url() -> str:
+    cfg = endpoint_config()
+    err = cfg["errors"].get("mcp")
+    if err:
+        raise T3LocalError(400, err, code="invalid_endpoint")
+    return str(cfg["mcpUrl"])
+
+
+def web_base_url() -> str:
+    cfg = endpoint_config()
+    err = cfg["errors"].get("web")
+    if err:
+        raise T3LocalError(400, err, code="invalid_endpoint")
+    return str(cfg["webBaseUrl"])
+
+
+def __getattr__(name: str):
+    # Dynamic compatibility attributes (never import-time-frozen profile paths or endpoints).
+    if name == "MCP_URL":
+        return mcp_url()
+    if name == "WEB_BASE_URL":
+        return web_base_url()
+    if name in ("HERMES_HOME", "REGISTRY_DIR", "REGISTRY_FILE", "AUTO_TOKEN_FILE"):
+        mapping = {
+            "HERMES_HOME": hermes_home,
+            "REGISTRY_DIR": registry_dir,
+            "REGISTRY_FILE": registry_file,
+            "AUTO_TOKEN_FILE": auto_token_file,
+        }
+        return mapping[name]()
+    raise AttributeError(name)
+
+
+def _auto_token_label(home: str | Path | None = None) -> str:
+    if profile_label(home) == "default":
+        return AUTO_TOKEN_LABEL_BASE
+    return f"{AUTO_TOKEN_LABEL_BASE}-{profile_key(home)}"
 
 
 def _now_iso() -> str:
@@ -119,13 +346,14 @@ def _t3_environment_id() -> str:
 
 
 def thread_web_url(thread_id: str) -> str:
+    base = web_base_url()
     if not thread_id:
-        return WEB_BASE_URL
+        return base
     env_id = _t3_environment_id()
     encoded = quote(thread_id, safe="")
     if env_id:
-        return f"{WEB_BASE_URL}/{env_id}/{encoded}"
-    return f"{WEB_BASE_URL}/{encoded}"
+        return f"{base}/{env_id}/{encoded}"
+    return f"{base}/{encoded}"
 
 
 # ---------------------------------------------------------------------------
@@ -166,6 +394,19 @@ def _read_token_file(path: Path, source: str, *, check_expiry: bool = True) -> d
     return out
 
 
+def _read_secret_token() -> str | None:
+    """Read the optional profile-scoped ``T3AGENTS_TOKEN`` secret via Hermes public get_secret."""
+    try:
+        import agent.secret_scope as secret_scope  # type: ignore
+
+        value = secret_scope.get_secret("T3AGENTS_TOKEN")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    except Exception:
+        pass
+    return None
+
+
 def _is_token_expiring_soon(data: dict[str, Any], buffer_s: float = AUTO_TOKEN_REFRESH_BUFFER_S) -> bool:
     exp = _token_expiry_ts(data)
     if exp is None:
@@ -173,20 +414,32 @@ def _is_token_expiring_soon(data: dict[str, Any], buffer_s: float = AUTO_TOKEN_R
     return exp < time.time() + buffer_s
 
 
+def _token_lock() -> threading.Lock:
+    key = str(auto_token_file().resolve())
+    with _TOKEN_LOCKS_GUARD:
+        lock = _TOKEN_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _TOKEN_LOCKS[key] = lock
+        return lock
+
+
 def _save_auto_token(payload: dict[str, Any]) -> None:
-    AUTO_TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = AUTO_TOKEN_FILE.with_suffix(".json.tmp")
+    path = auto_token_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     try:
         os.chmod(tmp, 0o600)
     except OSError:
         pass
-    os.replace(tmp, AUTO_TOKEN_FILE)
+    os.replace(tmp, path)
 
 
 def _revoke_stale_auto_tokens() -> int:
-    """Best-effort revoke previous plugin-managed bearer sessions before minting a new one."""
+    """Best-effort revoke previous plugin-managed bearer sessions for this profile label only."""
     revoked = 0
+    label = _auto_token_label()
     try:
         proc = _run_t3_cli(["auth", "session", "list", "--json"], timeout=8.0)
         if proc.returncode != 0:
@@ -200,7 +453,7 @@ def _revoke_stale_auto_tokens() -> int:
             if item.get("method") != "bearer-access-token":
                 continue
             client = item.get("client") if isinstance(item.get("client"), dict) else {}
-            if client.get("label") != AUTO_TOKEN_LABEL:
+            if client.get("label") != label:
                 continue
             sid = item.get("sessionId")
             if not sid:
@@ -217,10 +470,15 @@ def _revoke_stale_auto_tokens() -> int:
 
 
 def _issue_auto_token() -> dict[str, Any]:
-    """Mint a 30-day scoped bearer access token via the local `t3` CLI (zero manual MCP setup)."""
+    """Mint a 30-day scoped bearer access token via the local ``t3`` CLI for this profile."""
     cli = find_t3_cli()
     if not cli:
-        raise T3LocalError(401, "未找到本地 t3 CLI，请先安装 T3 Code CLI（https://t3.codes）。")
+        raise T3LocalError(
+            401,
+            "Local t3 CLI not found. Install T3 Code CLI (https://t3.codes) or set T3AGENTS_TOKEN.",
+            code="t3_cli_missing",
+        )
+    label = _auto_token_label()
     _revoke_stale_auto_tokens()
     args = [
         "auth",
@@ -229,7 +487,7 @@ def _issue_auto_token() -> dict[str, Any]:
         "--ttl",
         AUTO_TOKEN_TTL,
         "--label",
-        AUTO_TOKEN_LABEL,
+        label,
         "--subject",
         AUTO_TOKEN_SUBJECT,
         "--json",
@@ -239,17 +497,23 @@ def _issue_auto_token() -> dict[str, Any]:
     try:
         proc = _run_t3_cli(args, timeout=12.0)
     except subprocess.TimeoutExpired as exc:
-        raise T3LocalError(504, "自动签发本地 T3 访问令牌超时。") from exc
+        raise T3LocalError(504, "Timed out issuing a local T3 bearer token.", code="token_issue_timeout") from exc
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
-        raise T3LocalError(401, f"自动签发本地 T3 访问令牌失败: {err[:240]}")
+        raise T3LocalError(
+            401,
+            f"Failed to issue a local T3 bearer token: {err[:240]}",
+            code="token_issue_failed",
+        )
     try:
         issued = json.loads(proc.stdout or "{}")
     except (json.JSONDecodeError, ValueError) as exc:
-        raise T3LocalError(502, "解析 t3 auth session issue 输出失败。") from exc
+        raise T3LocalError(
+            502, "Failed to parse t3 auth session issue output.", code="token_issue_parse_failed"
+        ) from exc
     tok = str(issued.get("token") or issued.get("accessToken") or issued.get("access_token") or "").strip()
     if not tok:
-        raise T3LocalError(502, "t3 auth session issue 未返回有效令牌。")
+        raise T3LocalError(502, "t3 auth session issue did not return a token.", code="token_issue_empty")
     exp_iso = issued.get("expiresAt")
     exp_ts = _parse_iso_ts(exp_iso) if isinstance(exp_iso, str) else None
     scopes = issued.get("scopes") if isinstance(issued.get("scopes"), list) else list(AUTO_TOKEN_SCOPES)
@@ -262,6 +526,7 @@ def _issue_auto_token() -> dict[str, Any]:
         "issued_at": issued.get("issuedAt") or _now_iso(),
         "expires_at": exp_ts,
         "expiresAt": exp_iso,
+        "label": label,
         "source": "auto",
     }
     try:
@@ -273,21 +538,21 @@ def _issue_auto_token() -> dict[str, Any]:
 
 
 def ensure_token(force_refresh: bool = False, *, allow_issue: bool = True) -> dict[str, Any]:
-    """Return a valid local T3 bearer token: plugin-managed -> legacy MCP -> auto-issued via t3 CLI."""
-    with _TOKEN_LOCK:
+    """Return a valid local T3 bearer token: profile secret -> auto-issued via t3 CLI -> cached auto token.
+
+    Never reads Hermes MCP credential files, .env files, or other tools' token stores.
+    """
+    with _token_lock():
         fallback_soon: dict[str, Any] | None = None
         if not force_refresh:
-            auto_tok = _read_token_file(AUTO_TOKEN_FILE, "auto", check_expiry=True)
+            secret = _read_secret_token()
+            if secret:
+                return {"access_token": secret, "token_type": "Bearer", "source": "secret"}
+            auto_tok = _read_token_file(auto_token_file(), "auto", check_expiry=True)
             if auto_tok is not None:
                 if not _is_token_expiring_soon(auto_tok):
                     return auto_tok
                 fallback_soon = auto_tok
-            legacy_tok = _read_token_file(TOKEN_FILE, "legacy_mcp", check_expiry=True)
-            if legacy_tok is not None:
-                if not _is_token_expiring_soon(legacy_tok) and fallback_soon is None:
-                    return legacy_tok
-                if fallback_soon is None:
-                    fallback_soon = legacy_tok
 
         if allow_issue and find_t3_cli():
             try:
@@ -295,56 +560,89 @@ def ensure_token(force_refresh: bool = False, *, allow_issue: bool = True) -> di
             except T3LocalError:
                 if fallback_soon is not None:
                     return fallback_soon
+                secret = _read_secret_token()
+                if secret:
+                    return {"access_token": secret, "token_type": "Bearer", "source": "secret"}
                 raise
 
         if fallback_soon is not None:
             return fallback_soon
 
+        secret = _read_secret_token()
+        if secret:
+            return {"access_token": secret, "token_type": "Bearer", "source": "secret"}
+
         if find_t3_cli():
-            raise T3LocalError(401, "尚未获取本地 T3 访问令牌，请点击「一键启动并连接」或重试。")
-        raise T3LocalError(401, "未检测到本地 T3 Code CLI 且无可用访问令牌，请先安装 T3 Code CLI（https://t3.codes）。")
+            raise T3LocalError(
+                401,
+                "No local T3 token yet. Retry or set the optional T3AGENTS_TOKEN secret.",
+                code="token_missing",
+            )
+        raise T3LocalError(
+            401,
+            "Local T3 CLI not found and no T3AGENTS_TOKEN secret configured. Install T3 Code CLI (https://t3.codes).",
+            code="t3_cli_missing",
+        )
 
 
 def load_token(check_expiry: bool = True, *, auto_issue: bool = True) -> dict[str, Any]:
     if auto_issue and check_expiry:
         return ensure_token(force_refresh=False, allow_issue=True)
-    for path, src in ((AUTO_TOKEN_FILE, "auto"), (TOKEN_FILE, "legacy_mcp")):
-        tok = _read_token_file(path, src, check_expiry=check_expiry)
-        if tok is not None:
-            return tok
+    secret = _read_secret_token()
+    if secret:
+        return {"access_token": secret, "token_type": "Bearer", "source": "secret"}
+    tok = _read_token_file(auto_token_file(), "auto", check_expiry=check_expiry)
+    if tok is not None:
+        return tok
     if find_t3_cli():
-        raise T3LocalError(401, "尚未获取本地 T3 访问令牌。")
-    raise T3LocalError(401, "未找到本地 T3 访问令牌，且未检测到本地 t3 CLI。")
+        raise T3LocalError(401, "No local T3 token acquired yet.", code="token_missing")
+    raise T3LocalError(
+        401,
+        "No local T3 token and no local t3 CLI found.",
+        code="t3_cli_missing",
+    )
 
 
 def token_status() -> dict[str, Any]:
     cli_found = bool(find_t3_cli())
-    auto_exists = AUTO_TOKEN_FILE.exists()
-    legacy_exists = TOKEN_FILE.exists()
-    for path, src in ((AUTO_TOKEN_FILE, "auto"), (TOKEN_FILE, "legacy_mcp")):
-        tok = _read_token_file(path, src, check_expiry=True)
-        if tok is not None:
-            return {
-                "exists": True,
-                "ok": True,
-                "error": None,
-                "expiresAt": tok.get("expires_at"),
-                "source": src,
-                "t3CliFound": cli_found,
-                "autoAuthSupported": cli_found,
-            }
-    exists = auto_exists or legacy_exists
-    err = (
-        "尚未生成本地 T3 访问令牌（可自动签发）"
-        if (cli_found and not exists)
-        else "本地 T3 访问令牌已过期（可自动续签）"
-        if (cli_found and exists)
-        else "未检测到本地 T3 Code CLI，请先安装 t3（https://t3.codes）"
-    )
+    path = auto_token_file()
+    auto_exists = path.exists()
+    secret = _read_secret_token()
+    if secret:
+        return {
+            "exists": True,
+            "ok": True,
+            "error": None,
+            "errorCode": None,
+            "expiresAt": None,
+            "source": "secret",
+            "t3CliFound": cli_found,
+            "autoAuthSupported": cli_found,
+        }
+    tok = _read_token_file(path, "auto", check_expiry=True)
+    if tok is not None:
+        return {
+            "exists": True,
+            "ok": True,
+            "error": None,
+            "errorCode": None,
+            "expiresAt": tok.get("expires_at"),
+            "source": "auto",
+            "t3CliFound": cli_found,
+            "autoAuthSupported": cli_found,
+        }
+    exists = auto_exists
+    if cli_found and not exists:
+        err, code = "No local T3 token yet (auto-issued on use).", "token_missing"
+    elif cli_found and exists:
+        err, code = "Local T3 token expired (auto-renewed on use).", "token_expired"
+    else:
+        err, code = "Local T3 CLI not found. Install t3 (https://t3.codes) or set T3AGENTS_TOKEN.", "t3_cli_missing"
     return {
         "exists": exists,
         "ok": False,
         "error": err,
+        "errorCode": code,
         "expiresAt": None,
         "source": None,
         "t3CliFound": cli_found,
@@ -353,21 +651,24 @@ def token_status() -> dict[str, Any]:
 
 
 def is_t3_service_reachable(timeout: float = 1.5) -> bool:
-    """Fast TCP probe to check whether the local T3 Code server is listening."""
+    """Fast TCP probe to check whether the local loopback T3 Code server is listening."""
     try:
-        from urllib.parse import urlparse
-
-        parsed = urlparse(MCP_URL)
+        parsed = urlsplit(mcp_url())
         host = parsed.hostname or "127.0.0.1"
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         with socket.create_connection((host, port), timeout=timeout):
             return True
-    except OSError:
+    except Exception:
         return False
 
 
-def ensure_t3_service_and_auth() -> dict[str, Any]:
-    """Ensure local T3 service is running, a valid bearer token is minted, and CLIs are synced."""
+def ensure_t3_service_and_auth(*, apply_cli_sync: bool = False) -> dict[str, Any]:
+    """Ensure the local T3 service is running and a valid token exists.
+
+    CLI discovery is read-only unless the caller explicitly opts into applying detected
+    CLIs (``apply_cli_sync=True`` + an explicit UI confirmation), and even then only
+    through :func:`apply_detected_clis`.
+    """
     cli = find_t3_cli()
     if not cli:
         return {
@@ -377,7 +678,10 @@ def ensure_t3_service_and_auth() -> dict[str, Any]:
             "startedService": False,
             "tokenOk": False,
             "tokenSource": None,
-            "error": "未检测到本地 T3 Code CLI，请先安装 https://t3.codes 后重试。",
+            "newlyEnabled": [],
+            "pendingEnable": [],
+            "error": "Local T3 CLI not found. Install https://t3.codes and retry.",
+            "errorCode": "t3_cli_missing",
         }
 
     running = is_t3_service_reachable(timeout=1.2)
@@ -401,25 +705,32 @@ def ensure_t3_service_and_auth() -> dict[str, Any]:
     tok_ok = False
     tok_src = None
     tok_err = None
+    tok_code = None
     try:
         tok = ensure_token(force_refresh=False, allow_issue=True)
         tok_ok = bool(tok.get("access_token"))
         tok_src = tok.get("source")
     except Exception as exc:
         tok_err = str(exc)
+        tok_code = getattr(exc, "code", None)
 
     newly_enabled: list[str] = []
+    pending_enable: list[str] = []
     try:
-        scan = discover_and_sync_local_clis(auto_enable=True, force=True)
+        scan = discover_and_sync_local_clis(auto_enable=False, force=True)
         newly_enabled = list(scan.get("newlyEnabled") or [])
+        pending_enable = list(scan.get("pendingEnable") or [])
     except Exception:
         pass
 
     err = None
+    err_code = None
     if not running:
-        err = "已尝试启动本地 T3 服务，但尚未监听默认端口。请在终端运行 `t3 service status` 或 `t3 service install` 查看原因。"
+        err = "Tried to start the local T3 service but it is not listening yet. Run `t3 service status` or `t3 service install`."
+        err_code = "service_not_running"
     elif not tok_ok:
-        err = tok_err or "无法自动签发本地 T3 访问令牌。"
+        err = tok_err or "Unable to issue a local T3 bearer token."
+        err_code = tok_code or "token_missing"
 
     return {
         "ok": bool(running and tok_ok),
@@ -429,17 +740,23 @@ def ensure_t3_service_and_auth() -> dict[str, Any]:
         "tokenOk": tok_ok,
         "tokenSource": tok_src,
         "newlyEnabled": newly_enabled,
+        "pendingEnable": pending_enable,
         "error": err,
+        "errorCode": err_code,
     }
 
 
 def _parse_rpc_response(status_code: int, text: str) -> dict[str, Any]:
     if status_code == 401:
-        raise T3LocalError(401, "本地 T3 拒绝令牌 (401) — 令牌已过期或失效，可通过本机 t3 CLI 自动续签后重试")
+        raise T3LocalError(
+            401,
+            "Local T3 rejected the bearer token (401). It will be renewed automatically when possible.",
+            code="t3_unauthorized",
+        )
     if status_code == 404:
-        raise T3LocalError(502, "MCP 会话已失效且重连失败 (404)")
+        raise T3LocalError(502, "Local T3 MCP session expired and reconnect failed (404).", code="t3_session_expired")
     if status_code != 200:
-        raise T3LocalError(502, f"本地 T3 HTTP {status_code}: {text[:300]}")
+        raise T3LocalError(502, f"Local T3 HTTP {status_code}: {text[:300]}", code="t3_http_error")
 
     data: dict[str, Any] | None = None
     if text.startswith("event:") or "\ndata:" in text or text.startswith("data:"):
@@ -450,16 +767,16 @@ def _parse_rpc_response(status_code: int, text: str) -> dict[str, Any]:
                     data = json.loads(payload_str)
                     break
         if data is None:
-            raise T3LocalError(502, "本地 T3 SSE 响应缺少 data 行")
+            raise T3LocalError(502, "Local T3 SSE response is missing a data line.", code="t3_sse_invalid")
     else:
         data = json.loads(text)
 
     if not isinstance(data, dict):
-        raise T3LocalError(502, "本地 T3 返回了非 JSON 对象响应")
+        raise T3LocalError(502, "Local T3 returned a non-JSON-object response.", code="t3_invalid_response")
     if "error" in data:
         err = data["error"]
         msg = err.get("message", err) if isinstance(err, dict) else str(err)
-        raise T3LocalError(502, f"本地 T3 RPC 错误: {msg}")
+        raise T3LocalError(502, f"Local T3 RPC error: {msg}", code="t3_rpc_error")
     return data.get("result") or {}
 
 
@@ -467,7 +784,7 @@ def _extract_tool_result(result: dict[str, Any]) -> dict[str, Any]:
     content = result.get("content") or []
     raw = "\n".join(c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text")
     if result.get("isError"):
-        raise T3LocalError(502, raw or "本地 T3 工具执行返回错误")
+        raise T3LocalError(502, raw or "Local T3 tool execution returned an error.", code="t3_tool_error")
     if not raw.strip():
         return {}
     try:
@@ -502,11 +819,12 @@ class _SyncMcpClient:
         return self._client
 
     def _initialize(self, token: str) -> str:
+        url = mcp_url()
         c = self._get_client()
         headers = _make_headers(token)
         try:
             resp = c.post(
-                MCP_URL,
+                url,
                 headers=headers,
                 json={
                     "jsonrpc": "2.0",
@@ -520,20 +838,20 @@ class _SyncMcpClient:
                 },
             )
         except Exception as exc:
-            raise T3LocalError(503, f"无法连接本地 T3 服务 ({MCP_URL}): {exc}") from exc
+            raise T3LocalError(503, f"Unable to connect to local T3 service ({url}): {exc}", code="t3_unreachable") from exc
 
         if resp.status_code == 401:
-            raise T3LocalError(401, "本地 T3 拒绝令牌 (401)")
+            raise T3LocalError(401, "Local T3 rejected the bearer token (401).", code="t3_unauthorized")
         if resp.status_code != 200:
-            raise T3LocalError(502, f"T3 initialize HTTP {resp.status_code}: {resp.text[:200]}")
+            raise T3LocalError(502, f"T3 initialize HTTP {resp.status_code}: {resp.text[:200]}", code="t3_http_error")
 
         sid = resp.headers.get("mcp-session-id")
         if not sid:
-            raise T3LocalError(502, "T3 未返回 MCP-Session-Id")
+            raise T3LocalError(502, "T3 did not return MCP-Session-Id.", code="t3_session_missing")
         self._session_id = sid
         try:
             c.post(
-                MCP_URL,
+                url,
                 headers=_make_headers(token, sid),
                 json={"jsonrpc": "2.0", "method": "notifications/initialized"},
             )
@@ -544,6 +862,7 @@ class _SyncMcpClient:
 
     def call_tool(self, name: str, arguments: dict[str, Any] | None = None, timeout: float = 60.0) -> dict[str, Any]:
         with self._lock:
+            url = mcp_url()
             tok = ensure_token(force_refresh=False)["access_token"]
             c = self._get_client()
             if not self._init_done:
@@ -564,9 +883,9 @@ class _SyncMcpClient:
                 "params": {"name": name, "arguments": arguments or {}},
             }
             try:
-                resp = c.post(MCP_URL, headers=_make_headers(tok, self._session_id), json=payload, timeout=timeout)
+                resp = c.post(url, headers=_make_headers(tok, self._session_id), json=payload, timeout=timeout)
             except Exception as exc:
-                raise T3LocalError(503, f"调用本地 T3 失败 ({name}): {exc}") from exc
+                raise T3LocalError(503, f"Local T3 call failed ({name}): {exc}", code="t3_unreachable") from exc
 
             if resp.status_code == 401 and find_t3_cli():
                 tok = ensure_token(force_refresh=True)["access_token"]
@@ -574,15 +893,15 @@ class _SyncMcpClient:
                 self._session_id = None
                 self._initialize(tok)
                 try:
-                    resp = c.post(MCP_URL, headers=_make_headers(tok, self._session_id), json=payload, timeout=timeout)
+                    resp = c.post(url, headers=_make_headers(tok, self._session_id), json=payload, timeout=timeout)
                 except Exception as exc:
-                    raise T3LocalError(503, f"续签令牌后调用本地 T3 失败 ({name}): {exc}") from exc
+                    raise T3LocalError(503, f"Local T3 call failed after token renewal ({name}): {exc}", code="t3_unreachable") from exc
             elif resp.status_code == 404 or (resp.status_code == 400 and "Session" in resp.text):
                 self._initialize(tok)
                 try:
-                    resp = c.post(MCP_URL, headers=_make_headers(tok, self._session_id), json=payload, timeout=timeout)
+                    resp = c.post(url, headers=_make_headers(tok, self._session_id), json=payload, timeout=timeout)
                 except Exception as exc:
-                    raise T3LocalError(503, f"重连调用本地 T3 失败 ({name}): {exc}") from exc
+                    raise T3LocalError(503, f"Local T3 call failed after reconnect ({name}): {exc}", code="t3_unreachable") from exc
 
             result = _parse_rpc_response(resp.status_code, resp.text)
             return _extract_tool_result(result)
@@ -620,11 +939,12 @@ class _AsyncMcpClient:
         return client
 
     async def _initialize(self, token: str) -> str:
+        url = mcp_url()
         c = self._get_client()
         headers = _make_headers(token)
         try:
             resp = await c.post(
-                MCP_URL,
+                url,
                 headers=headers,
                 json={
                     "jsonrpc": "2.0",
@@ -638,20 +958,20 @@ class _AsyncMcpClient:
                 },
             )
         except Exception as exc:
-            raise T3LocalError(503, f"无法连接本地 T3 服务 ({MCP_URL}): {exc}") from exc
+            raise T3LocalError(503, f"Unable to connect to local T3 service ({url}): {exc}", code="t3_unreachable") from exc
 
         if resp.status_code == 401:
-            raise T3LocalError(401, "本地 T3 拒绝令牌 (401)")
+            raise T3LocalError(401, "Local T3 rejected the bearer token (401).", code="t3_unauthorized")
         if resp.status_code != 200:
-            raise T3LocalError(502, f"T3 initialize HTTP {resp.status_code}: {resp.text[:200]}")
+            raise T3LocalError(502, f"T3 initialize HTTP {resp.status_code}: {resp.text[:200]}", code="t3_http_error")
 
         sid = resp.headers.get("mcp-session-id")
         if not sid:
-            raise T3LocalError(502, "T3 未返回 MCP-Session-Id")
+            raise T3LocalError(502, "T3 did not return MCP-Session-Id.", code="t3_session_missing")
         self._session_id = sid
         try:
             await c.post(
-                MCP_URL,
+                url,
                 headers=_make_headers(token, sid),
                 json={"jsonrpc": "2.0", "method": "notifications/initialized"},
             )
@@ -662,6 +982,7 @@ class _AsyncMcpClient:
 
     async def call_tool(self, name: str, arguments: dict[str, Any] | None = None, timeout: float = 60.0) -> dict[str, Any]:
         async with self._get_lock():
+            url = mcp_url()
             tok = (await asyncio.to_thread(ensure_token, False))["access_token"]
             c = self._get_client()
             if not self._init_done:
@@ -682,9 +1003,9 @@ class _AsyncMcpClient:
                 "params": {"name": name, "arguments": arguments or {}},
             }
             try:
-                resp = await c.post(MCP_URL, headers=_make_headers(tok, self._session_id), json=payload, timeout=timeout)
+                resp = await c.post(url, headers=_make_headers(tok, self._session_id), json=payload, timeout=timeout)
             except Exception as exc:
-                raise T3LocalError(503, f"调用本地 T3 失败 ({name}): {exc}") from exc
+                raise T3LocalError(503, f"Local T3 call failed ({name}): {exc}", code="t3_unreachable") from exc
 
             if resp.status_code == 401 and find_t3_cli():
                 tok = (await asyncio.to_thread(ensure_token, True))["access_token"]
@@ -692,15 +1013,15 @@ class _AsyncMcpClient:
                 self._session_id = None
                 await self._initialize(tok)
                 try:
-                    resp = await c.post(MCP_URL, headers=_make_headers(tok, self._session_id), json=payload, timeout=timeout)
+                    resp = await c.post(url, headers=_make_headers(tok, self._session_id), json=payload, timeout=timeout)
                 except Exception as exc:
-                    raise T3LocalError(503, f"续签令牌后调用本地 T3 失败 ({name}): {exc}") from exc
+                    raise T3LocalError(503, f"Local T3 call failed after token renewal ({name}): {exc}", code="t3_unreachable") from exc
             elif resp.status_code == 404 or (resp.status_code == 400 and "Session" in resp.text):
                 await self._initialize(tok)
                 try:
-                    resp = await c.post(MCP_URL, headers=_make_headers(tok, self._session_id), json=payload, timeout=timeout)
+                    resp = await c.post(url, headers=_make_headers(tok, self._session_id), json=payload, timeout=timeout)
                 except Exception as exc:
-                    raise T3LocalError(503, f"重连调用本地 T3 失败 ({name}): {exc}") from exc
+                    raise T3LocalError(503, f"Local T3 call failed after reconnect ({name}): {exc}", code="t3_unreachable") from exc
 
             result = _parse_rpc_response(resp.status_code, resp.text)
             return _extract_tool_result(result)
@@ -1282,52 +1603,115 @@ def scan_installed_clis() -> dict[str, dict[str, Any]]:
     return results
 
 
+def invalidate_cli_discovery_cache() -> None:
+    global _CLI_DISCOVERY_CACHE, _CLI_DISCOVERY_CACHE_TS
+    with _CLI_DISCOVERY_LOCK:
+        _CLI_DISCOVERY_CACHE = None
+        _CLI_DISCOVERY_CACHE_TS = 0.0
+
+
+def _read_t3_settings(settings_path: Path) -> dict[str, Any] | None:
+    if not settings_path.exists():
+        return None
+    try:
+        raw = settings_path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    if not raw.strip():
+        return None
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _existing_provider_drivers(data: dict[str, Any] | None) -> set[str]:
+    if not isinstance(data, dict):
+        return set()
+    instances = data.get("providerInstances")
+    if not isinstance(instances, dict):
+        return set()
+    out: set[str] = set()
+    for key, val in instances.items():
+        if isinstance(val, dict) and val.get("driver"):
+            out.add(str(val.get("driver")))
+        if key:
+            out.add(str(key))
+    return out
+
+
+def _compute_pending_enable(
+    settings_path: Path,
+    detected: dict[str, dict[str, Any]],
+) -> tuple[list[str], list[dict[str, Any]], bool, bool]:
+    """Read-only computation of detected installed CLIs not present in T3 settings."""
+    data = _read_t3_settings(settings_path)
+    settings_exists = settings_path.exists()
+    settings_valid = data is not None
+    existing = _existing_provider_drivers(data)
+    pending: list[str] = []
+    details: list[dict[str, Any]] = []
+    for driver, info in (detected or {}).items():
+        if not isinstance(info, dict) or not info.get("installed"):
+            continue
+        spec = DRIVER_CLI_SPECS.get(driver) or {}
+        if driver in existing:
+            continue
+        pending.append(driver)
+        details.append({
+            "driver": driver,
+            "displayName": spec.get("displayName") or info.get("displayName") or driver,
+            "binaryPath": info.get("binaryPath"),
+            "settingsPath": str(settings_path),
+            "enabled": True,
+        })
+    would_update = bool(pending and settings_exists and settings_valid)
+    return pending, details, settings_exists, settings_valid
+
+
 def _sync_t3_settings(
     settings_path: Path,
     installed_drivers: list[str],
     detected: dict[str, dict[str, Any]],
+    *,
+    selected_drivers: list[str] | None = None,
 ) -> tuple[list[str], bool]:
-    """Add newly detected CLIs to T3 settings.json providerInstances without clobbering user choices."""
-    if not settings_path.exists():
-        return [], False
-    try:
-        raw = settings_path.read_text(encoding="utf-8")
-    except OSError:
-        return [], False
-    if not raw.strip():
-        return [], False
-    try:
-        data = json.loads(raw)
-    except (json.JSONDecodeError, ValueError, TypeError):
-        return [], False
-    if not isinstance(data, dict):
+    """Explicitly add selected newly detected CLIs to T3 settings providerInstances.
+
+    Never called during startup/scan/status; callers must go through
+    :func:`apply_detected_clis` with explicit user confirmation. Existing entries
+    (including ``enabled: false``) are preserved verbatim.
+    """
+    data = _read_t3_settings(settings_path)
+    if data is None:
         return [], False
     instances = data.get("providerInstances")
     if instances is None:
         instances = {}
     elif not isinstance(instances, dict):
         return [], False
+    existing = _existing_provider_drivers(data)
+    allowed = set(installed_drivers or [])
+    if selected_drivers is not None:
+        allowed &= {str(d) for d in selected_drivers}
 
     newly_enabled: list[str] = []
-    for driver in installed_drivers:
+    for driver in sorted(allowed):
         spec = DRIVER_CLI_SPECS.get(driver)
         if spec is None:
             continue
-        info = detected.get(driver) or {}
+        info = (detected or {}).get(driver) or {}
         if not info.get("installed"):
             continue
-        exists = any(
-            str(key) == driver and isinstance(val, dict) and val.get("driver") == driver
-            for key, val in instances.items()
-        )
-        if exists:
-            # Respect manual user configuration — especially enabled=false.
+        if driver in existing:
             continue
         instances[driver] = {
             "driver": driver,
             "displayName": spec.get("displayName") or driver,
             "enabled": True,
         }
+        existing.add(driver)
         newly_enabled.append(driver)
 
     if not newly_enabled:
@@ -1348,12 +1732,65 @@ def _sync_t3_settings(
     return newly_enabled, True
 
 
+def apply_detected_clis(
+    settings_path: Path | None = None,
+    drivers: list[str] | None = None,
+    *,
+    confirm: bool = False,
+    detected: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Explicitly write selected detected CLIs into T3 settings after user confirmation."""
+    if confirm is not True:
+        raise T3LocalError(
+            400,
+            "Explicit confirmation is required before modifying T3 settings.",
+            code="confirm_required",
+        )
+    path = Path(settings_path) if settings_path else t3_settings_file()
+    data = _read_t3_settings(path)
+    if not path.exists():
+        raise T3LocalError(
+            400,
+            "T3 settings file not found; start T3 once before enabling detected CLIs.",
+            code="settings_not_found",
+        )
+    if data is None:
+        raise T3LocalError(
+            400,
+            "T3 settings file is empty or invalid; refusing to modify it.",
+            code="settings_invalid",
+        )
+    detected = detected if detected is not None else scan_installed_clis()
+    installed = [d for d, info in detected.items() if isinstance(info, dict) and info.get("installed")]
+    selected = [str(d) for d in (drivers if drivers is not None else installed)]
+    before = sorted(_existing_provider_drivers(data))
+    newly_enabled, updated = _sync_t3_settings(
+        path, installed, detected, selected_drivers=selected
+    )
+    after = sorted(_existing_provider_drivers(_read_t3_settings(path)))
+    invalidate_cli_discovery_cache()
+    return {
+        "ok": True,
+        "settingsUpdated": updated,
+        "newlyEnabled": newly_enabled,
+        "settingsPath": str(path),
+        "beforeDrivers": before,
+        "afterDrivers": after,
+        "appliedByProfile": profile_key(),
+    }
+
+
 def discover_and_sync_local_clis(
-    auto_enable: bool = True,
+    auto_enable: bool = False,
     force: bool = False,
     cache_ttl_s: float = 60.0,
 ) -> dict[str, Any]:
-    """Scan local CLIs and (optionally) auto-enable installed ones in T3 Code settings.json."""
+    """Read-only scan of local CLIs with optional pending-enable preview.
+
+    ``auto_enable`` defaults to False and is retained only for backward compatibility;
+    even when True it no longer writes T3 settings implicitly. Use
+    :func:`apply_detected_clis` with explicit confirmation to write.
+    """
     global _CLI_DISCOVERY_CACHE, _CLI_DISCOVERY_CACHE_TS
     global _CLI_DISCOVERY_CACHE_SETTINGS_PATH, _CLI_DISCOVERY_CACHE_AUTO_ENABLED
 
@@ -1367,7 +1804,6 @@ def discover_and_sync_local_clis(
             and cache_ttl_s > 0
             and (time.time() - _CLI_DISCOVERY_CACHE_TS) < cache_ttl_s
             and _CLI_DISCOVERY_CACHE_SETTINGS_PATH == settings_path_str
-            and (not auto_enable or _CLI_DISCOVERY_CACHE_AUTO_ENABLED)
         )
         if cache_fresh:
             cached = copy.deepcopy(_CLI_DISCOVERY_CACHE or {})
@@ -1377,26 +1813,249 @@ def discover_and_sync_local_clis(
 
         detected = scan_installed_clis()
         installed_drivers = [driver for driver, info in detected.items() if info.get("installed")]
-        newly_enabled: list[str] = []
-        settings_updated = False
-        if auto_enable:
-            try:
-                newly_enabled, settings_updated = _sync_t3_settings(settings_path, installed_drivers, detected)
-            except Exception:
-                newly_enabled, settings_updated = [], False
+        pending, details, settings_exists, settings_valid = _compute_pending_enable(settings_path, detected)
 
         result: dict[str, Any] = {
             "detected": detected,
-            "newlyEnabled": newly_enabled,
-            "settingsUpdated": settings_updated,
+            "newlyEnabled": [],
+            "pendingEnable": pending,
+            "pendingEnableDetails": details,
+            "settingsUpdated": False,
+            "wouldUpdateSettings": bool(pending and settings_exists and settings_valid),
             "settingsPath": settings_path_str,
+            "settingsExists": settings_exists,
+            "settingsValid": settings_valid,
             "installedDrivers": installed_drivers,
         }
         _CLI_DISCOVERY_CACHE = copy.deepcopy(result)
         _CLI_DISCOVERY_CACHE_TS = time.time()
         _CLI_DISCOVERY_CACHE_SETTINGS_PATH = settings_path_str
-        _CLI_DISCOVERY_CACHE_AUTO_ENABLED = bool(auto_enable)
+        _CLI_DISCOVERY_CACHE_AUTO_ENABLED = False
         return result
+
+
+_REFRESH_LOCKS: dict[str, threading.Lock] = {}
+_REFRESH_GUARD = threading.Lock()
+
+
+def _refresh_lock() -> threading.Lock:
+    key = str(hermes_home().resolve())
+    with _REFRESH_GUARD:
+        lock = _REFRESH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _REFRESH_LOCKS[key] = lock
+        return lock
+
+
+def provider_catalog_signature(providers: list[dict[str, Any]]) -> str:
+    """Stable signature over provider/model capabilities to detect catalog changes."""
+    canonical: list[dict[str, Any]] = []
+    for p in providers or []:
+        if not isinstance(p, dict):
+            continue
+        models: list[dict[str, Any]] = []
+        for m in p.get("models") or []:
+            if not isinstance(m, dict):
+                continue
+            options: list[dict[str, Any]] = []
+            for o in m.get("options") or []:
+                if not isinstance(o, dict):
+                    continue
+                options.append({
+                    "id": o.get("id"),
+                    "values": o.get("values"),
+                    "default": o.get("default") if "default" in o else None,
+                    "isThinking": bool(o.get("isThinking")),
+                })
+            options.sort(key=lambda x: str(x.get("id") or ""))
+            models.append({
+                "id": m.get("id"),
+                "label": m.get("label"),
+                "options": options,
+                "thinkingValues": m.get("thinkingValues"),
+                "thinkingDefault": m.get("thinkingDefault"),
+            })
+        models.sort(key=lambda x: str(x.get("id") or ""))
+        canonical.append({
+            "providerInstanceId": p.get("providerInstanceId") or p.get("instanceId") or "",
+            "driverKind": p.get("driverKind") or "",
+            "ready": bool(p.get("ready")),
+            "constraints": p.get("constraints") or [],
+            "runtimeModes": p.get("runtimeModes") or [],
+            "models": models,
+        })
+    canonical.sort(key=lambda x: str(x.get("providerInstanceId") or ""))
+    blob = json.dumps(canonical, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def _rpc_refresh_endpoint() -> str | None:
+    for env_name in ("T3AGENTS_LOCAL_RPC_URL", "T3AGENTS_T3_RPC_URL"):
+        raw = os.environ.get(env_name)
+        if raw and raw.strip():
+            try:
+                return validate_loopback_url(raw.strip(), name=env_name)
+            except T3LocalError:
+                return "__invalid__"
+    return None
+
+
+def _refresh_t3_provider_rpc(refresh_models: bool = True) -> dict[str, Any]:
+    """Best-effort adapter calling T3's internal provider-refresh RPC when exposed locally."""
+    if not refresh_models:
+        return {"supported": False, "refreshed": False, "error": None}
+    endpoint = _rpc_refresh_endpoint()
+    if endpoint is None:
+        return {"supported": False, "refreshed": False, "error": None}
+    if endpoint == "__invalid__":
+        return {"supported": False, "refreshed": False, "error": "invalid_endpoint"}
+    try:
+        import httpx
+
+        tok = ensure_token(force_refresh=False)["access_token"]
+        with httpx.Client(timeout=httpx.Timeout(5.0), trust_env=False) as client:
+            resp = client.post(
+                endpoint,
+                headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+                json={"method": "server.refreshProviders", "params": {"refreshModels": True, "reloadSecrets": False}},
+            )
+        if resp.status_code == 200:
+            return {"supported": True, "refreshed": True, "error": None}
+        return {"supported": False, "refreshed": False, "error": f"http_{resp.status_code}"}
+    except Exception as exc:
+        return {"supported": False, "refreshed": False, "error": str(exc)[:160]}
+
+
+def refresh_t3_provider_catalog(
+    *,
+    refresh_models: bool = False,
+    restart_service: bool = False,
+    confirm_restart: bool = False,
+) -> dict[str, Any]:
+    """Refresh local CLI discovery cache + T3 provider/model catalog (explicit restart only)."""
+    if restart_service and not confirm_restart:
+        raise T3LocalError(
+            400,
+            "Restarting the T3 service requires explicit confirmation.",
+            code="confirm_restart_required",
+        )
+    with _refresh_lock():
+        invalidate_cli_discovery_cache()
+        scan = discover_and_sync_local_clis(auto_enable=False, force=True)
+        rpc_info = {"supported": False, "refreshed": False, "error": None}
+        if refresh_models:
+            rpc_info = _refresh_t3_provider_rpc(True)
+            if not rpc_info.get("supported"):
+                scan = discover_and_sync_local_clis(auto_enable=False, force=True)
+
+        restart_attempted = False
+        restart_result: dict[str, Any] | None = None
+        if restart_service:
+            restart_attempted = True
+            cli = find_t3_cli()
+            if not cli:
+                restart_result = {"ok": False, "error": "t3_cli_missing"}
+            else:
+                try:
+                    proc = _run_t3_cli(["service", "restart"], timeout=20.0)
+                    ok = proc.returncode == 0
+                    if ok:
+                        deadline = time.time() + 8.0
+                        while time.time() < deadline:
+                            if is_t3_service_reachable(timeout=1.0):
+                                break
+                            time.sleep(0.5)
+                    restart_result = {
+                        "ok": ok,
+                        "returncode": proc.returncode,
+                        "reachable": is_t3_service_reachable(timeout=1.0),
+                    }
+                except Exception as exc:
+                    restart_result = {"ok": False, "error": str(exc)[:200]}
+
+        caps = call_tool_sync("orchestrator_capabilities", {})
+        providers = format_providers(caps, detected_clis=scan.get("detected"))
+        signature = provider_catalog_signature(providers)
+        configured_rpc = _rpc_refresh_endpoint() not in (None, "__invalid__")
+        return {
+            "providers": providers,
+            "modelSignature": signature,
+            "refreshedAt": _now_iso(),
+            "rpcRefresh": rpc_info,
+            "restartAttempted": restart_attempted,
+            "restartResult": restart_result,
+            "refreshCapabilities": {
+                "rpcRefreshSupported": bool(rpc_info.get("supported") or configured_rpc),
+                "restartAvailable": bool(find_t3_cli()),
+            },
+            "scan": scan,
+        }
+
+
+def get_profile_settings(home: str | Path | None = None) -> dict[str, Any]:
+    """Read per-profile soft-switch + runtime mode settings (safe defaults)."""
+    defaults: dict[str, Any] = {
+        "enabled": True,
+        "allowFullAccess": False,
+        "defaultRuntimeMode": DEFAULT_RUNTIME_MODE,
+        "updatedAt": None,
+        "setBy": None,
+        "appliedByProfile": None,
+    }
+    path = profile_file(home)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return defaults
+    if not isinstance(data, dict):
+        return defaults
+    out = dict(defaults)
+    for key in ("enabled", "allowFullAccess"):
+        if isinstance(data.get(key), bool):
+            out[key] = data[key]
+    mode = data.get("defaultRuntimeMode")
+    if isinstance(mode, str) and mode.strip() and not _is_elevated_mode(mode):
+        out["defaultRuntimeMode"] = _normalize_runtime_mode(mode)
+    for key in ("updatedAt", "setBy", "appliedByProfile"):
+        if isinstance(data.get(key), str):
+            out[key] = data[key]
+    return out
+
+
+def update_profile_settings(home: str | Path | None = None, **patch: Any) -> dict[str, Any]:
+    """Update per-profile settings atomically; rejects elevated default runtime mode."""
+    if "enabled" in patch and patch["enabled"] is not None:
+        if not isinstance(patch["enabled"], bool):
+            raise T3LocalError(400, "enabled must be a boolean.", code="invalid_profile_setting")
+    if "allowFullAccess" in patch and patch["allowFullAccess"] is not None:
+        if not isinstance(patch["allowFullAccess"], bool):
+            raise T3LocalError(400, "allowFullAccess must be a boolean.", code="invalid_profile_setting")
+    if "defaultRuntimeMode" in patch and patch["defaultRuntimeMode"] is not None:
+        mode = _normalize_runtime_mode(str(patch["defaultRuntimeMode"]))
+        if _is_elevated_mode(mode):
+            raise T3LocalError(
+                400,
+                "defaultRuntimeMode cannot be an elevated mode; use explicit per-launch opt-in.",
+                code="invalid_profile_setting",
+            )
+        patch["defaultRuntimeMode"] = mode
+    path = profile_file(home)
+    current = get_profile_settings(home)
+    for key in ("enabled", "allowFullAccess", "defaultRuntimeMode"):
+        if patch.get(key) is not None:
+            current[key] = patch[key]
+    current["updatedAt"] = _now_iso()
+    current["setBy"] = "user"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(current, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+    return current
+
+
+def is_profile_enabled(home: str | Path | None = None) -> bool:
+    return bool(get_profile_settings(home).get("enabled", True))
 
 
 def classify_provider_status(
@@ -1406,28 +2065,32 @@ def classify_provider_status(
     installed: bool,
 ) -> tuple[str, str, str | None]:
     """Map provider capabilities + local CLI detection to a user-facing status."""
+    try:
+        web_settings = f"{web_base_url()}/settings/providers"
+    except T3LocalError:
+        web_settings = "the configured loopback T3 settings page"
     if ready:
-        return "ready", "已就绪", None
+        return "ready", "Ready", None
     if len(constraints) == 0 and model_count == 0 and installed:
         return (
             "needs_auth",
-            "已安装 · 待登录",
-            f"已检测到本机 CLI 并自动启用，请打开 {WEB_BASE_URL}/settings/providers 点击 Sign in 完成登录后加载模型。",
+            "Installed · sign-in required",
+            f"Local CLI detected and enabled; open {web_settings} and click Sign in to load models.",
         )
     low = " | ".join(str(c).lower() for c in constraints)
     if "disabled" in low:
         if installed:
             return (
                 "disabled_installed",
-                "已安装 · 已禁用",
-                f"本机已检测到 CLI，但在 T3 Code 中被禁用；请打开 {WEB_BASE_URL}/settings/providers 启用。",
+                "Installed · disabled",
+                f"Local CLI detected but disabled in T3 Code; enable it at {web_settings}.",
             )
-        return "not_installed", "未安装", None
+        return "not_installed", "Not installed", None
     if "not installed" in low or "not found" in low:
-        return "not_installed", "未安装", None
+        return "not_installed", "Not installed", None
     if any(k in low for k in ("sign in", "auth", "login", "token", "credential")):
-        return "needs_auth", "待登录", f"请打开 {WEB_BASE_URL}/settings/providers 完成登录认证。"
-    return "unavailable", "未就绪", None
+        return "needs_auth", "Sign-in required", f"Open {web_settings} to finish sign-in."
+    return "unavailable", "Unavailable", None
 
 
 def format_providers(
@@ -1559,17 +2222,21 @@ def resolve_agent_provider(providers: list[dict[str, Any]], agent: str | None) -
         return matched_ready
 
     available = [agent_summary(p) for p in ready]
-    available_text = ", ".join(f"{a['shortName']}({a['dispatchToken']})" for a in available) or "无"
+    available_text = ", ".join(f"{a['shortName']}({a['dispatchToken']})" for a in available) or "none"
     # Find the provider in the full list to explain why it's not ready.
     any_provider = next((p for p in providers if _provider_matches(p, token)), None)
     if any_provider is not None:
         constraints = any_provider.get("constraints") or []
         if any_provider.get("statusCode") == "needs_auth":
             display = any_provider.get("displayName") or any_provider.get("providerInstanceId") or token
+            try:
+                settings_url = f"{web_base_url()}/settings/providers"
+            except T3LocalError:
+                settings_url = "the T3 settings page"
             raise T3LocalError(
                 400,
-                f"Agent '{display}' 已安装并启用，但尚未在 T3 Code 中完成登录（暂无可用模型）。"
-                f"请打开 {WEB_BASE_URL}/settings/providers 点击 Sign in 登录后重试。",
+                f"Agent '{display}' is installed and enabled but not signed in yet (no available models). "
+                f"Open {settings_url} and click Sign in, then retry.",
                 extra={
                     "availableAgents": available,
                     "constraints": constraints,
@@ -1577,13 +2244,14 @@ def resolve_agent_provider(providers: list[dict[str, Any]], agent: str | None) -
                     "providerInstanceId": any_provider.get("providerInstanceId") or "",
                     "statusCode": "needs_auth",
                     "setupHint": any_provider.get("setupHint")
-                    or f"请打开 {WEB_BASE_URL}/settings/providers 点击 Sign in 完成登录。",
+                    or f"Open {settings_url} and click Sign in.",
                 },
+                code="agent_needs_auth",
             )
-        reason = "; ".join(str(c) for c in constraints) if constraints else "无可用模型"
+        reason = "; ".join(str(c) for c in constraints) if constraints else "no available models"
         raise T3LocalError(
             400,
-            f"指定的本地 Agent '{token}' 未就绪（{reason}）。当前已就绪: {available_text}",
+            f"Local agent '{token}' is not ready ({reason}). Ready now: {available_text}",
             extra={
                 "availableAgents": available,
                 "constraints": constraints,
@@ -1591,14 +2259,16 @@ def resolve_agent_provider(providers: list[dict[str, Any]], agent: str | None) -
                 "providerInstanceId": any_provider.get("providerInstanceId") or "",
                 "statusCode": any_provider.get("statusCode") or "",
             },
+            code="agent_not_ready",
         )
     raise T3LocalError(
         400,
-        f"未找到本地 Agent '{token}'（未安装或名称无效）。当前已就绪: {available_text}",
+        f"Local agent '{token}' not found (not installed or invalid name). Ready now: {available_text}",
         extra={
             "availableAgents": available,
             "requestedAgent": token,
         },
+        code="agent_not_found",
     )
 
 
@@ -1651,12 +2321,29 @@ def match_model(models: list[dict[str, Any]], requested: str | None) -> dict[str
     return None
 
 
+def _normalize_runtime_mode(mode: str | None) -> str:
+    raw = str(mode or "").strip().lower().replace("_", "-")
+    if raw in ("fullaccess", "full"):
+        return "full-access"
+    if raw in ("unrestricted", "yolo"):
+        return "full-access"
+    return raw
+
+
+def _is_elevated_mode(mode: str | None) -> bool:
+    return _normalize_runtime_mode(mode) in ELEVATED_RUNTIME_MODES or str(mode or "").strip().lower() in ELEVATED_RUNTIME_MODES
+
+
 def resolve_dispatch_selection(
     providers: list[dict[str, Any]],
     agent: str | None = None,
     model: str | None = None,
     thinking_level: str | None = None,
     runtime_mode: str | None = None,
+    *,
+    allow_elevated: bool = False,
+    confirm_full_access: bool = False,
+    default_runtime_mode: str | None = None,
 ) -> dict[str, Any]:
     """Resolve (modelSelection, runtimeMode, metadata, notices) for a new dispatch."""
     ready = [p for p in providers if p.get("ready")]
@@ -1725,27 +2412,103 @@ def resolve_dispatch_selection(
     if thinking.get("applied") is not None and thinking.get("optionId") and (thinking.get("explicit") or thinking.get("default") is not None):
         model_selection["options"] = {thinking["optionId"]: thinking["applied"]}
 
-    supported_modes = [str(m) for m in (chosen.get("runtimeModes") or [])]
-    default_mode = DEFAULT_RUNTIME_MODE if (not supported_modes or DEFAULT_RUNTIME_MODE in supported_modes) else supported_modes[0]
-    requested_mode = (str(runtime_mode).strip() if runtime_mode is not None else "") or None
+    supported_modes = [str(m) for m in (chosen.get("runtimeModes") or []) if str(m).strip()]
+    supported_low = {m.lower(): m for m in supported_modes}
+    pref = _normalize_runtime_mode(default_runtime_mode or DEFAULT_RUNTIME_MODE)
+    if not _is_elevated_mode(pref):
+        safe_pref = pref
+    else:
+        safe_pref = DEFAULT_RUNTIME_MODE
+    preferred_safe = (safe_pref,) + tuple(
+        m for m in SAFE_RUNTIME_MODE_PREFERENCE if _normalize_runtime_mode(m) != safe_pref
+    )
+    chosen_mode = ""
+    if not supported_modes:
+        chosen_mode = safe_pref
+    else:
+        for pref_mode in preferred_safe:
+            hit = supported_low.get(pref_mode.lower())
+            if hit:
+                chosen_mode = hit
+                break
+        if not chosen_mode:
+            non_elevated = [m for m in supported_modes if not _is_elevated_mode(m)]
+            if non_elevated:
+                chosen_mode = non_elevated[0]
+            else:
+                # Provider only supports elevated modes; never auto-select them.
+                chosen_mode = ""
+                notices.append({
+                    "code": "elevated_mode_requires_opt_in",
+                    "field": "runtimeMode",
+                    "requested": runtime_mode,
+                    "applied": None,
+                    "message": (
+                        "This provider only offers elevated runtime modes. "
+                        "Explicitly opt in to full-access and confirm it to use one."
+                    ),
+                })
+
+    requested_mode_raw = (str(runtime_mode).strip() if runtime_mode is not None else "") or None
+    requested_mode = _normalize_runtime_mode(requested_mode_raw) if requested_mode_raw else None
+    runtime_mode_explicit = False
+    elevated = False
     if requested_mode:
-        if not supported_modes or requested_mode in supported_modes:
+        is_elev = _is_elevated_mode(requested_mode)
+        if is_elev and not (allow_elevated and confirm_full_access):
+            raise T3LocalError(
+                403,
+                "Elevated runtime mode (full-access) requires explicit user opt-in and confirmation.",
+                extra={
+                    "code": "elevated_mode_requires_opt_in",
+                    "supportedModes": supported_modes,
+                    "requestedMode": requested_mode_raw,
+                    "allowElevated": bool(allow_elevated),
+                    "confirmFullAccess": bool(confirm_full_access),
+                },
+                code="elevated_mode_requires_opt_in",
+            )
+        hit = supported_low.get(requested_mode)
+        if not supported_modes:
             chosen_mode = requested_mode
+            runtime_mode_explicit = True
+            elevated = is_elev
+        elif hit:
+            chosen_mode = hit
+            runtime_mode_explicit = True
+            elevated = is_elev
+        elif is_elev:
+            raise T3LocalError(
+                403,
+                f"Provider does not support elevated runtime mode '{requested_mode_raw}' (supported: {', '.join(supported_modes)}).",
+                extra={
+                    "code": "elevated_mode_requires_opt_in",
+                    "supportedModes": supported_modes,
+                    "requestedMode": requested_mode_raw,
+                },
+                code="elevated_mode_requires_opt_in",
+            )
         else:
-            chosen_mode = default_mode
             notices.append({
                 "code": "runtime_mode_fallback",
                 "field": "runtimeMode",
-                "requested": requested_mode,
+                "requested": requested_mode_raw,
                 "applied": chosen_mode,
-                "message": f"{display} 不支持运行模式 '{requested_mode}'（可选: {', '.join(supported_modes)}），已回退为 '{chosen_mode}'",
+                "message": (
+                    f"{display} does not support runtime mode '{requested_mode_raw}' "
+                    f"(available: {', '.join(supported_modes)}); using '{chosen_mode}'."
+                ),
             })
-    else:
-        chosen_mode = default_mode
+    elif chosen_mode:
+        elevated = _is_elevated_mode(chosen_mode)
 
     return {
         "modelSelection": model_selection,
         "runtimeMode": chosen_mode,
+        "runtimeModeExplicit": runtime_mode_explicit,
+        "elevated": elevated,
+        "requiresElevatedOptIn": bool(not chosen_mode and supported_modes and all(_is_elevated_mode(m) for m in supported_modes)),
+        "allowElevated": bool(allow_elevated),
         "providerInstanceId": pid,
         "shortName": short,
         "displayName": display,
@@ -1970,19 +2733,28 @@ _ALIAS_STOPWORDS = frozenset({
     "t3", "t3agents", "hermes", "agy", "antigravity", "pi", "cc", "claude", "codex", "opencode",
     "gemini", "hydrogen", "neon", "carbon", "opus", "sonnet", "deepseek", "flash", "magpie",
     "low", "medium", "high", "xhigh", "off", "default", "model", "thinking", "mcp",
+    "gpt", "o1", "o3", "o4", "haiku", "grok", "cursor", "kiro", "muse", "aider", "cline",
+    "goose", "amp", "kimi", "qwen", "copilot", "droid", "auggie", "acp", "llm", "ai",
+    "the", "can", "you", "we", "i", "should", "would", "could", "what", "how", "why",
+    "make", "made", "get", "got", "set", "add", "new", "old", "all", "some", "any", "not",
 })
 
 _ZH_ALIAS_TERMS: tuple[tuple[str, str], ...] = (
     ("通信测试", "comm-test"),
     ("连通性", "ping-test"),
-    ("通信", "comm"),
+    ("完整内容", "content"),
     ("单元测试", "unit-test"),
+    ("集成测试", "integration-test"),
+    ("国际化", "i18n"),
+    ("通信", "comm"),
+    ("回归", "regression"),
     ("单测", "unit-test"),
     ("测试", "test"),
     ("登录", "login"),
     ("认证", "auth"),
     ("鉴权", "auth"),
-    ("授权", "auth"),
+    ("授权", "permission"),
+    ("权限", "permission"),
     ("配对", "pair"),
     ("图标", "icon"),
     ("界面", "ui"),
@@ -1990,21 +2762,30 @@ _ZH_ALIAS_TERMS: tuple[tuple[str, str], ...] = (
     ("布局", "layout"),
     ("主题", "theme"),
     ("抽屉", "drawer"),
+    ("弹窗", "dialog"),
+    ("按钮", "button"),
+    ("面板", "panel"),
+    ("控制台", "console"),
     ("重构", "refactor"),
-    ("优化", "opt"),
+    ("优化", "optimize"),
     ("性能", "perf"),
     ("修复", "fix"),
     ("排查", "debug"),
     ("调试", "debug"),
-    ("报错", "err"),
+    ("报错", "fix"),
+    ("异常", "fix"),
     ("错误", "err"),
     ("检查", "check"),
     ("审查", "review"),
     ("评审", "review"),
     ("验证", "verify"),
+    ("校验", "validate"),
     ("巡检", "audit"),
-    ("清理", "clean"),
+    ("审计", "audit"),
+    ("清理", "cleanup"),
+    ("缓存", "cache"),
     ("同步", "sync"),
+    ("刷新", "refresh"),
     ("升级", "upgrade"),
     ("安装", "install"),
     ("部署", "deploy"),
@@ -2018,17 +2799,37 @@ _ZH_ALIAS_TERMS: tuple[tuple[str, str], ...] = (
     ("调研", "research"),
     ("检索", "search"),
     ("搜索", "search"),
+    ("导出", "export"),
+    ("导入", "import"),
+    ("迁移", "migrate"),
+    ("归档", "archive"),
+    ("分页", "pagination"),
+    ("列表", "list"),
+    ("过滤", "filter"),
+    ("排序", "sort"),
+    ("聚合", "group"),
+    ("文案", "copy"),
+    ("模型", "model"),
     ("配置", "config"),
     ("数据库", "db"),
     ("接口", "api"),
-    ("网络", "net"),
+    ("网络", "network"),
     ("代理", "proxy"),
-    ("安全", "sec"),
+    ("并发", "concurrency"),
+    ("超时", "timeout"),
+    ("断线", "reconnect"),
+    ("重试", "retry"),
+    ("安全", "security"),
+    ("兼容", "compat"),
     ("日志", "log"),
     ("设计", "design"),
     ("规划", "plan"),
     ("命名", "naming"),
     ("插件", "plugin"),
+    ("技能", "skill"),
+    ("记忆", "memory"),
+    ("索引", "index"),
+    ("统计", "stats"),
 )
 
 
@@ -2043,6 +2844,34 @@ def _sanitize_alias_prefix(provider_id: str | None) -> str:
     return cleaned or "agent"
 
 
+def normalize_target(raw: str | None) -> str:
+    """Normalize a target reference (alias/threadId/@t3:mention) from chat/API input."""
+    t = str(raw or "").strip()
+    changed = True
+    while changed and t:
+        changed = False
+        prev = t
+        t = t.strip().strip("`").strip().strip('"').strip("'").strip()
+        low = t.lower()
+        for pfx in ("@t3:", "t3:", "@t3-", "t3-", "@"):
+            if low.startswith(pfx):
+                t = t[len(pfx):].strip()
+                changed = True
+                break
+        else:
+            if t.startswith(":") or t.startswith("："):
+                t = t[1:].strip()
+                changed = True
+        if t != prev:
+            changed = True
+    t = t.rstrip(".,;:!?，。；：！？、").rstrip("`").strip()
+    return t
+
+
+def _strip_alias_prefix(target: str) -> str:
+    return normalize_target(target)
+
+
 def _sanitize_alias_slug(raw: str | None, max_len: int = 16) -> str:
     s = _strip_alias_prefix(raw or "")
     if not s:
@@ -2052,23 +2881,40 @@ def _sanitize_alias_slug(raw: str | None, max_len: int = 16) -> str:
     if len(cleaned) > max_len:
         parts = cleaned.split("-")
         acc: list[str] = []
-        for p in parts:
-            cand = "-".join([*acc, p])
+        for part in parts:
+            cand = "-".join([*acc, part])
             if len(cand) <= max_len:
-                acc.append(p)
+                acc.append(part)
             else:
                 break
         cleaned = "-".join(acc) if acc else cleaned[:max_len].rstrip("-")
     return cleaned
 
 
-def suggest_task_alias(title: str | None = None, message: str | None = None, provider_id: str | None = None) -> str:
-    """Derive a short, task-descriptive ASCII kebab-case alias (<=16 chars) from title/message."""
-    sources = [s.strip() for s in (title, message) if isinstance(s, str) and s.strip()]
+def _extract_task_tokens(title: str | None = None, message: str | None = None) -> list[str]:
+    """Extract up to 3 meaningful ASCII kebab tokens from title/message."""
+    sources = [str(s).strip() for s in (title, message) if isinstance(s, str) and s.strip()]
     for text in sources:
         if text.startswith("mcp:") or text.startswith("thread:"):
             continue
-        # 1. Extract meaningful Chinese task concepts first (ordered by appearance)
+        cleaned = re.sub(r"@t3(?::|-)?[A-Za-z0-9_.-]*", " ", text, flags=re.I)
+        cleaned = re.sub(r"\bt3-[a-z0-9_-]+", " ", cleaned, flags=re.I)
+
+        en_hits: list[tuple[int, str]] = []
+        for m in re.finditer(r"[A-Za-z][A-Za-z0-9_]{1,20}", cleaned):
+            tok_raw = m.group(0)
+            if "_" in tok_raw:
+                parts = [p.lower() for p in tok_raw.split("_") if p]
+            else:
+                parts = [tok_raw.lower()]
+            for tok in parts:
+                tok = re.sub(r"[^a-z0-9]+", "-", tok).strip("-")
+                if not tok or tok in _ALIAS_STOPWORDS or len(tok) < 2:
+                    continue
+                if re.fullmatch(r"v?\d+", tok):
+                    continue
+                en_hits.append((m.start(), tok))
+
         zh_hits: list[tuple[int, str]] = []
         used_spans: list[tuple[int, int]] = []
         for zh, slug in _ZH_ALIAS_TERMS:
@@ -2082,22 +2928,12 @@ def suggest_task_alias(title: str | None = None, message: str | None = None, pro
             zh_hits.append((idx, slug))
         zh_hits.sort(key=lambda x: x[0])
 
-        # 2. Extract meaningful ASCII tokens (skipping stopwords/model/provider names)
-        en_hits: list[tuple[int, str]] = []
-        for m in re.finditer(r"[A-Za-z][A-Za-z0-9_]{1,15}", text):
-            tok = m.group(0).lower().replace("_", "-")
-            if tok in _ALIAS_STOPWORDS or len(tok) < 2:
-                continue
-            if re.fullmatch(r"v?\d+", tok):
-                continue
-            en_hits.append((m.start(), tok))
-
-        combined = sorted(zh_hits + en_hits, key=lambda x: x[0])
         tokens: list[str] = []
         seen: set[str] = set()
-        for _pos, slug in combined:
+        # Prefer ASCII technical words, then Chinese task-concept mappings.
+        for _pos, slug in sorted(en_hits + zh_hits, key=lambda x: (0 if x in en_hits else 1, x[0])):
             for part in slug.split("-"):
-                if not part or part in seen:
+                if not part or part in seen or part in _ALIAS_STOPWORDS:
                     continue
                 seen.add(part)
                 tokens.append(part)
@@ -2108,46 +2944,134 @@ def suggest_task_alias(title: str | None = None, message: str | None = None, pro
         if tokens:
             slug = _sanitize_alias_slug("-".join(tokens), max_len=16)
             if slug and len(slug) >= 2:
-                return slug
-    return ""
+                return tokens
+    return []
 
 
-def _strip_alias_prefix(target: str) -> str:
-    """Strip wrappers Hermes Desktop chat chips may add: backticks and repeated @t3:/t3:/@ prefixes."""
-    t = str(target or "").strip()
-    changed = True
-    while changed and t:
-        changed = False
-        stripped = t.strip().strip("`").strip()
-        if stripped != t:
-            t = stripped
-            changed = True
-        low = t.lower()
-        for pfx in ("@t3:", "t3:", "@"):
-            if low.startswith(pfx):
-                t = t[len(pfx):].strip()
-                changed = True
+def suggest_task_alias_with_source(
+    title: str | None = None,
+    message: str | None = None,
+    provider_id: str | None = None,
+) -> dict[str, Any]:
+    """Return {'alias', 'source', 'tokens'} derived from task title/message."""
+    sources = [("title", title), ("message", message)]
+    for source, text in sources:
+        if not isinstance(text, str) or not text.strip():
+            continue
+        if text.strip().startswith(("mcp:", "thread:")):
+            continue
+        tokens = _extract_task_tokens(title=text if source == "title" else None,
+                                      message=text if source == "message" else None)
+        if tokens:
+            slug = _sanitize_alias_slug("-".join(tokens), max_len=16)
+            if slug and len(slug) >= 2:
+                return {"alias": slug, "source": f"task_{source}", "tokens": tokens}
+    return {"alias": "", "source": "fallback", "tokens": []}
+
+
+def suggest_task_alias(title: str | None = None, message: str | None = None, provider_id: str | None = None) -> str:
+    """Derive a short, task-descriptive ASCII kebab-case alias (<=16 chars) from title/message."""
+    return str(suggest_task_alias_with_source(title=title, message=message, provider_id=provider_id).get("alias") or "")
+
+
+def _is_generic_title(title: str | None) -> bool:
+    low = str(title or "").strip().lower()
+    return low in ("", "local subagent", "local agent", "new thread", "subagent", "untitled", "new subagent")
+
+
+def _meaningful_task_slug(title: str | None, message: str | None) -> tuple[str, str]:
+    info = suggest_task_alias_with_source(title=title, message=message)
+    return str(info.get("alias") or ""), str(info.get("source") or "fallback")
+
+
+def _same_project_root(a: str | None, b: str | None) -> bool:
+    na, nb = normalize_path(a), normalize_path(b)
+    if not na or not nb:
+        return False
+    if "/.t3/scratch" in na or "/.t3/scratch" in nb:
+        return False
+    return na == nb or na.startswith(nb + "/") or nb.startswith(na + "/")
+
+
+def classify_entry(
+    entry: dict[str, Any],
+    *,
+    now_ts: float,
+    ttl_days: int,
+    hermes_session_ids: list[str] | tuple[str, ...] = (),
+    cwd: str | None = None,
+    workspace: str | None = None,
+    project_id: str | None = None,
+) -> dict[str, Any]:
+    """Single source of truth for top-level subagent classification (mutually exclusive)."""
+    tid = str(entry.get("threadId") or "")
+    is_child = bool(entry.get("parentThreadId")) or tid.startswith("thread:delegated-task:")
+    archived = bool(entry.get("archived"))
+    last_ts = _parse_iso_ts(entry.get("lastActiveAt")) or _parse_iso_ts(entry.get("createdAt")) or now_ts
+    age_days = max(0.0, (now_ts - last_ts) / 86400.0)
+    expired = bool(ttl_days > 0 and not archived and age_days >= ttl_days)
+    sessions = [str(s) for s in (entry.get("hermesSessions") or []) if s]
+    bound_ids = [s for s in sessions if s in set(hermes_session_ids or [])]
+    bound = bool(bound_ids)
+    e_pid = str(entry.get("projectId") or "")
+    same_project = False
+    if project_id and e_pid and e_pid == str(project_id):
+        same_project = True
+    else:
+        for cand in (cwd, workspace):
+            if _same_project_root(entry.get("workspaceRoot"), cand):
+                same_project = True
                 break
-    return t.strip().strip("`").strip()
+    if archived:
+        category = "archived"
+    elif is_child:
+        category = "child"
+    elif expired:
+        category = "expired"
+    elif bound:
+        category = "current"
+    elif same_project:
+        category = "project"
+    else:
+        category = "other"
+    return {
+        "category": category,
+        "isChild": is_child,
+        "archived": archived,
+        "expired": expired,
+        "bound": bound,
+        "boundSessionIds": bound_ids,
+        "sameProject": same_project,
+        "ageDays": round(age_days, 2),
+    }
 
 
 class RegistryStore:
-    """Thread-safe, atomic JSON registry at $HERMES_HOME/plugin-data/t3agents/registry.json."""
+    """Thread-safe, atomic JSON registry under the active profile's plugin-data dir."""
 
     def __init__(self, path: Path | None = None) -> None:
-        self._path = path or REGISTRY_FILE
+        self._fixed_path = Path(path) if path is not None else None
         self._lock = threading.RLock()
 
+    @property
+    def _path(self) -> Path:
+        return self._fixed_path if self._fixed_path is not None else registry_file()
+
     def _load_unlocked(self) -> dict[str, Any]:
-        if not self._path.exists():
-            return {"version": 1, "settings": {"ttlDays": DEFAULT_TTL_DAYS}, "threads": {}}
+        path = self._path
+        default = {"version": 2, "settings": {"ttlDays": DEFAULT_TTL_DAYS}, "threads": {}}
+        if not path.exists():
+            return default
         try:
-            data = json.loads(self._path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 raise ValueError("invalid registry root")
         except Exception:
-            return {"version": 1, "settings": {"ttlDays": DEFAULT_TTL_DAYS}, "threads": {}}
-        data.setdefault("version", 1)
+            return default
+        if int(data.get("version") or 1) < 2:
+            data["version"] = 2
+            data.setdefault("ownerProfileKey", profile_key())
+        data.setdefault("version", 2)
         settings = data.setdefault("settings", {})
         if not isinstance(settings, dict):
             data["settings"] = {"ttlDays": DEFAULT_TTL_DAYS}
@@ -2157,10 +3081,13 @@ class RegistryStore:
         return data
 
     def _save_unlocked(self, data: dict[str, Any]) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self._path.with_suffix(".json.tmp")
+        path = self._path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data.setdefault("version", 2)
+        data.setdefault("ownerProfileKey", profile_key())
+        tmp = path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, self._path)
+        os.replace(tmp, path)
 
     def get_settings(self) -> dict[str, Any]:
         with self._lock:
@@ -2185,10 +3112,10 @@ class RegistryStore:
     ) -> str:
         if preferred:
             cand = _strip_alias_prefix(preferred)
-            if cand and cand.lower() not in existing_aliases:
-                return cand
-            slug_pref = _sanitize_alias_slug(preferred, max_len=16)
-            if slug_pref:
+            if cand:
+                if cand.lower() not in existing_aliases:
+                    return cand
+                slug_pref = _sanitize_alias_slug(cand, max_len=16) or "task"
                 idx = 2
                 while f"{slug_pref}-{idx}" in existing_aliases:
                     idx += 1
@@ -2208,6 +3135,20 @@ class RegistryStore:
         while f"{prefix}-{idx}" in existing_aliases:
             idx += 1
         return f"{prefix}-{idx}"
+
+    def _record_alias_history(self, entry: dict[str, Any], old_alias: str) -> None:
+        old = str(old_alias or "").strip()
+        if not old:
+            return
+        history = entry.setdefault("aliasHistory", [])
+        if not isinstance(history, list):
+            history = []
+            entry["aliasHistory"] = history
+        if any(isinstance(h, dict) and str(h.get("alias", "")).lower() == old.lower() for h in history):
+            return
+        history.append({"alias": old, "replacedAt": _now_iso()})
+        if len(history) > 20:
+            del history[:-20]
 
     def sync_from_t3(self, projects: list[dict[str, Any]], threads: list[dict[str, Any]]) -> dict[str, Any]:
         proj_map: dict[str, dict[str, Any]] = {}
@@ -2235,11 +3176,11 @@ class RegistryStore:
                 proj = proj_map.get(pid) or {}
                 pname = proj.get("title") or t.get("projectTitle") or ("Scratch" if not pid else pid)
                 wroot = proj.get("workspaceRoot") or t.get("workspaceRoot") or ""
-
                 ms = t.get("modelSelection") if isinstance(t.get("modelSelection"), dict) else {}
                 prov_id = ms.get("instanceId") or t.get("providerInstanceId") or ""
                 model_id = ms.get("model") or t.get("model") or ""
                 title = t.get("title") or tid
+                archived_explicit = ("archived" in t) or ("archivedAt" in t) or bool(t.get("archived"))
                 archived = bool(t.get("archived") or t.get("archivedAt"))
                 created_at = t.get("createdAt") or _now_iso()
                 updated_at = t.get("updatedAt") or t.get("lastActiveAt") or created_at
@@ -2251,21 +3192,21 @@ class RegistryStore:
                 except (TypeError, ValueError):
                     run_count = 0
                 link = t.get("link") or thread_web_url(tid)
-                extra_src = {
-                    "runtimeMode": t.get("runtimeMode"),
-                    "interactionMode": t.get("interactionMode"),
-                    "modelOptions": options_to_dict(ms.get("options")) if "options" in ms else (t.get("modelOptions") if isinstance(t.get("modelOptions"), dict) else None),
-                    "thinkingOptionId": t.get("thinkingOptionId"),
-                    "thinkingLevel": t.get("thinkingLevel"),
-                    "thinkingSupported": t.get("thinkingSupported"),
-                }
 
                 entry = reg_threads.get(tid)
                 if entry is None:
-                    alias = self._generate_unique_alias(prov_id, existing_aliases, title=title)
+                    if _is_generic_title(title):
+                        task_slug = ""
+                        alias_source = "fallback"
+                    else:
+                        task_slug, alias_source = _meaningful_task_slug(title, None)
+                    alias = self._generate_unique_alias(prov_id, existing_aliases, preferred=task_slug or None, title=title)
                     existing_aliases.add(alias.lower())
                     reg_threads[tid] = {
                         "alias": alias,
+                        "aliasSource": alias_source if task_slug else "fallback",
+                        "aliasManual": False,
+                        "aliasHistory": [],
                         "threadId": tid,
                         "projectId": pid,
                         "projectName": pname,
@@ -2282,35 +3223,17 @@ class RegistryStore:
                         "hermesSessions": [],
                         "createdAt": created_at,
                         "lastActiveAt": updated_at,
-                        "archived": archived,
+                        "archived": archived if archived_explicit else False,
                         "ttlDays": default_ttl,
-                        "runtimeMode": extra_src["runtimeMode"] or "",
-                        "interactionMode": extra_src["interactionMode"] or "",
-                        "modelOptions": extra_src["modelOptions"] if isinstance(extra_src["modelOptions"], dict) else {},
-                        "thinkingOptionId": extra_src["thinkingOptionId"] or "",
-                        "thinkingLevel": extra_src["thinkingLevel"] or "",
-                        "thinkingSupported": bool(extra_src["thinkingSupported"] or False),
+                        "runtimeMode": t.get("runtimeMode") or "",
+                        "interactionMode": t.get("interactionMode") or "",
+                        "modelOptions": options_to_dict(ms.get("options")) if "options" in ms else {},
+                        "thinkingOptionId": t.get("thinkingOptionId") or "",
+                        "thinkingLevel": t.get("thinkingLevel") or "",
+                        "thinkingSupported": bool(t.get("thinkingSupported") or False),
                     }
                     changed = True
                 else:
-                    entry_status = str(t.get("status") or entry.get("status") or "idle")
-                    entry_parent = (
-                        t.get("parentThreadId")
-                        or t.get("parent")
-                        or entry.get("parentThreadId")
-                    )
-                    if "waitingForInput" in t:
-                        entry_waiting = bool(t.get("waitingForInput"))
-                    else:
-                        entry_waiting = bool(entry.get("waitingForInput"))
-                    if "runCount" in t:
-                        try:
-                            entry_runs = int(t.get("runCount") or 0)
-                        except (TypeError, ValueError):
-                            entry_runs = int(entry.get("runCount") or 0)
-                    else:
-                        entry_runs = int(entry.get("runCount") or 0)
-                    entry_link = t.get("link") or entry.get("link") or thread_web_url(tid)
                     updates = {
                         "projectId": pid or entry.get("projectId", ""),
                         "projectName": pname or entry.get("projectName", ""),
@@ -2318,19 +3241,17 @@ class RegistryStore:
                         "providerInstanceId": prov_id or entry.get("providerInstanceId", ""),
                         "model": model_id or entry.get("model", ""),
                         "title": title or entry.get("title", tid),
-                        "status": entry_status,
-                        "parentThreadId": entry_parent,
-                        "waitingForInput": entry_waiting,
-                        "runCount": entry_runs,
+                        "status": status or entry.get("status", "idle"),
+                        "parentThreadId": parent_tid or entry.get("parentThreadId"),
+                        "waitingForInput": waiting_for_input,
+                        "runCount": run_count,
                         "updatedAt": updated_at,
-                        "link": entry_link,
+                        "link": t.get("link") or entry.get("link") or link,
                     }
                     for k, v in updates.items():
                         if entry.get(k) != v:
                             entry[k] = v
                             changed = True
-                    # Only override configuration fields when the source payload explicitly carries them
-                    # (t3_thread_list omits modelSelection.options, so absence must never wipe stored values).
                     for k in ("runtimeMode", "interactionMode", "thinkingOptionId", "thinkingLevel", "thinkingSupported"):
                         if k in t and t.get(k) is not None:
                             val = bool(t.get(k)) if k == "thinkingSupported" else t.get(k)
@@ -2347,14 +3268,17 @@ class RegistryStore:
                         if entry.get("modelOptions") != normalized_opts:
                             entry["modelOptions"] = normalized_opts
                             changed = True
-                    if archived and not entry.get("archived"):
-                        entry["archived"] = True
+                    if archived_explicit and bool(entry.get("archived")) != archived:
+                        entry["archived"] = archived
                         changed = True
                     cur_ts = _parse_iso_ts(entry.get("lastActiveAt")) or 0.0
                     new_ts = _parse_iso_ts(updated_at) or 0.0
                     if new_ts > cur_ts:
                         entry["lastActiveAt"] = updated_at
                         changed = True
+                    entry.setdefault("aliasHistory", [])
+                    entry.setdefault("aliasSource", "manual")
+                    entry.setdefault("aliasManual", True)
 
             if changed:
                 self._save_unlocked(data)
@@ -2365,6 +3289,7 @@ class RegistryStore:
         thread_id: str,
         *,
         alias: str | None = None,
+        alias_source: str | None = None,
         project_id: str = "",
         project_name: str = "",
         workspace_root: str = "",
@@ -2373,6 +3298,7 @@ class RegistryStore:
         title: str = "",
         message: str = "",
         hermes_session_id: str | None = None,
+        hermes_session_ids: list[str] | tuple[str, ...] | None = None,
         ttl_days: int | None = None,
         runtime_mode: str | None = None,
         interaction_mode: str | None = None,
@@ -2404,16 +3330,34 @@ class RegistryStore:
                 extra_fields["thinkingLevel"] = thinking_level
             if thinking_supported is not None:
                 extra_fields["thinkingSupported"] = bool(thinking_supported)
+
             if entry is None:
-                chosen_alias = self._generate_unique_alias(
-                    provider_id,
-                    existing_aliases,
-                    preferred=alias,
-                    title=title,
-                    message=message,
-                )
+                preferred_alias = _strip_alias_prefix(alias) if alias else ""
+                inferred_source = alias_source
+                if not preferred_alias:
+                    preferred_alias, inferred_source = _meaningful_task_slug(title, message)
+                if preferred_alias:
+                    if preferred_alias.lower() in existing_aliases:
+                        if alias:
+                            raise T3LocalError(
+                                400,
+                                f"Alias '{preferred_alias}' is already used by another thread.",
+                                code="alias_conflict",
+                            )
+                        choice = self._generate_unique_alias(provider_id, existing_aliases, preferred=preferred_alias)
+                    else:
+                        choice = preferred_alias
+                    source = alias_source or (inferred_source if inferred_source != "fallback" else "explicit")
+                    if not alias and inferred_source == "fallback":
+                        source = "explicit"
+                else:
+                    choice = self._generate_unique_alias(provider_id, existing_aliases)
+                    source = alias_source or "fallback"
                 entry = {
-                    "alias": chosen_alias,
+                    "alias": choice,
+                    "aliasSource": source,
+                    "aliasManual": bool(alias),
+                    "aliasHistory": [],
                     "threadId": thread_id,
                     "projectId": project_id,
                     "projectName": project_name or ("Scratch" if not project_id else project_id),
@@ -2447,11 +3391,28 @@ class RegistryStore:
                 entry.setdefault("runCount", 0)
                 entry.setdefault("updatedAt", now)
                 entry.setdefault("link", thread_web_url(thread_id))
+                entry.setdefault("aliasHistory", [])
+                entry.setdefault("aliasSource", "manual")
+                entry.setdefault("aliasManual", True)
                 if alias:
                     clean_alias = _strip_alias_prefix(alias)
-                    if clean_alias.lower() in existing_aliases:
-                        raise T3LocalError(400, f"别名 '{clean_alias}' 已被其他线程占用")
-                    entry["alias"] = clean_alias
+                    if clean_alias and clean_alias.lower() != str(entry.get("alias", "")).lower():
+                        if clean_alias.lower() in existing_aliases:
+                            raise T3LocalError(
+                                400,
+                                f"Alias '{clean_alias}' is already used by another thread.",
+                                code="alias_conflict",
+                            )
+                        self._record_alias_history(entry, str(entry.get("alias") or ""))
+                        entry["alias"] = clean_alias
+                        entry["aliasSource"] = alias_source or "explicit"
+                        entry["aliasManual"] = True
+                elif not entry.get("aliasManual", True) and entry.get("aliasSource") == "fallback":
+                    new_slug, new_source = _meaningful_task_slug(title, message)
+                    if new_slug and new_slug.lower() not in existing_aliases:
+                        self._record_alias_history(entry, str(entry.get("alias") or ""))
+                        entry["alias"] = new_slug
+                        entry["aliasSource"] = alias_source or new_source
                 if project_id:
                     entry["projectId"] = project_id
                 if project_name:
@@ -2469,10 +3430,13 @@ class RegistryStore:
                 entry["lastActiveAt"] = now
                 entry["archived"] = False
 
-            if hermes_session_id:
-                sessions = entry.setdefault("hermesSessions", [])
-                if hermes_session_id not in sessions:
-                    sessions.append(hermes_session_id)
+            sessions = entry.setdefault("hermesSessions", [])
+            if not isinstance(sessions, list):
+                sessions = []
+                entry["hermesSessions"] = sessions
+            for sid in [hermes_session_id, *(hermes_session_ids or [])]:
+                if isinstance(sid, str) and sid.strip() and sid not in sessions:
+                    sessions.append(sid.strip())
 
             self._save_unlocked(data)
             return dict(entry)
@@ -2497,77 +3461,185 @@ class RegistryStore:
                 self._save_unlocked(data)
             return dict(entry)
 
-    def resolve(self, target: str) -> dict[str, Any] | None:
-        if not target:
-            return None
-        clean = _strip_alias_prefix(target)
+    def _resolve_unlocked(self, data: dict[str, Any], target: str, *, include_archived: bool = True) -> dict[str, Any] | None:
+        details = self._resolve_detailed_unlocked(data, target, include_archived=include_archived)
+        return details.get("entry")
+
+    def _resolve_detailed_unlocked(self, data: dict[str, Any], target: str, *, include_archived: bool = True) -> dict[str, Any]:
+        threads = data.get("threads") or {}
+        clean = normalize_target(target)
+        candidates_all = []
+        for tid, entry in threads.items():
+            if not isinstance(entry, dict):
+                continue
+            candidates_all.append({
+                "alias": entry.get("alias"),
+                "threadId": tid,
+                "title": entry.get("title"),
+                "archived": bool(entry.get("archived")),
+            })
+        if not clean:
+            return {"entry": None, "reason": "empty_target", "candidates": candidates_all[:20], "matchedBy": None}
+        low = clean.lower()
+        if clean in threads:
+            entry = dict(threads[clean])
+            entry["matchedBy"] = "thread_id"
+            return {"entry": entry, "reason": "ok", "candidates": [], "matchedBy": "thread_id"}
+        for tid, entry in threads.items():
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("alias", "")).lower() == low:
+                out = dict(entry)
+                out["matchedBy"] = "alias"
+                return {"entry": out, "reason": "ok", "candidates": [], "matchedBy": "alias"}
+        for tid, entry in threads.items():
+            if not isinstance(entry, dict):
+                continue
+            for hist in entry.get("aliasHistory") or []:
+                if isinstance(hist, dict) and str(hist.get("alias", "")).lower() == low:
+                    out = dict(entry)
+                    out["matchedBy"] = "alias_history"
+                    return {"entry": out, "reason": "ok", "candidates": [], "matchedBy": "alias_history"}
+        prefix_hits = []
+        for tid, entry in threads.items():
+            if not isinstance(entry, dict):
+                continue
+            alias_low = str(entry.get("alias", "")).lower()
+            if alias_low.startswith(low):
+                prefix_hits.append((tid, entry))
+        if len(prefix_hits) == 1:
+            tid, entry = prefix_hits[0]
+            out = dict(entry)
+            out["matchedBy"] = "alias_prefix"
+            return {"entry": out, "reason": "ok", "candidates": [], "matchedBy": "alias_prefix"}
+        if len(prefix_hits) > 1:
+            return {
+                "entry": None,
+                "reason": "ambiguous_alias",
+                "candidates": [{"alias": e.get("alias"), "threadId": tid, "title": e.get("title"), "archived": bool(e.get("archived"))} for tid, e in prefix_hits[:20]],
+                "matchedBy": None,
+            }
+        title_hits = []
+        for tid, entry in threads.items():
+            if not isinstance(entry, dict):
+                continue
+            title_low = str(entry.get("title", "")).strip().lower()
+            if title_low == low:
+                title_hits.append((tid, entry))
+        if len(title_hits) == 1:
+            tid, entry = title_hits[0]
+            out = dict(entry)
+            out["matchedBy"] = "title"
+            return {"entry": out, "reason": "ok", "candidates": [], "matchedBy": "title"}
+        tid_prefix = [(tid, e) for tid, e in threads.items() if tid.lower().startswith(low)]
+        if len(tid_prefix) == 1:
+            tid, entry = tid_prefix[0]
+            out = dict(entry)
+            out["matchedBy"] = "thread_id_prefix"
+            return {"entry": out, "reason": "ok", "candidates": [], "matchedBy": "thread_id_prefix"}
+        return {"entry": None, "reason": "not_found", "candidates": candidates_all[:20], "matchedBy": None}
+
+    def resolve(self, target: str, *, include_archived: bool = True) -> dict[str, Any] | None:
         with self._lock:
             data = self._load_unlocked()
-            threads = data["threads"]
-            if clean in threads:
-                return dict(threads[clean])
-            low = clean.lower()
-            for entry in threads.values():
-                if str(entry.get("alias", "")).lower() == low:
-                    return dict(entry)
-            return None
+            return self._resolve_unlocked(data, target, include_archived=include_archived)
+
+    def resolve_detailed(self, target: str, *, include_archived: bool = True) -> dict[str, Any]:
+        with self._lock:
+            data = self._load_unlocked()
+            return self._resolve_detailed_unlocked(data, target, include_archived=include_archived)
 
     def bind_session(
         self,
         target: str,
-        hermes_session_id: str | None = None,
+        hermes_session_id: str | list[str] | None = None,
         *,
+        hermes_session_ids: list[str] | None = None,
         bind: bool = True,
         new_alias: str | None = None,
     ) -> dict[str, Any]:
-        clean = _strip_alias_prefix(target)
         with self._lock:
             data = self._load_unlocked()
             threads = data["threads"]
-            found_tid = None
-            if clean in threads:
-                found_tid = clean
-            else:
-                low = clean.lower()
-                for tid, entry in threads.items():
-                    if str(entry.get("alias", "")).lower() == low:
-                        found_tid = tid
-                        break
-            if not found_tid:
-                raise T3LocalError(404, f"未找到本地子 Agent '{target}'")
-
+            details = self._resolve_detailed_unlocked(data, target)
+            entry = details.get("entry")
+            if entry is None:
+                extra = {"candidates": details.get("candidates") or []}
+                raise T3LocalError(
+                    404,
+                    f"Local sub-agent '{target}' not found.",
+                    extra=extra,
+                    code="target_not_found",
+                )
+            found_tid = entry["threadId"]
             entry = threads[found_tid]
             if new_alias is not None:
                 clean_new = _strip_alias_prefix(new_alias)
                 if not clean_new:
-                    raise T3LocalError(400, "alias 不能为空")
+                    raise T3LocalError(400, "alias cannot be empty", code="alias_empty")
                 for tid, other in threads.items():
                     if tid != found_tid and str(other.get("alias", "")).lower() == clean_new.lower():
-                        raise T3LocalError(400, f"别名 '{clean_new}' 已被线程 {tid} 占用")
-                entry["alias"] = clean_new
+                        raise T3LocalError(
+                            400,
+                            f"Alias '{clean_new}' is already used by thread {tid}.",
+                            code="alias_conflict",
+                        )
+                if str(entry.get("alias", "")).lower() != clean_new.lower():
+                    self._record_alias_history(entry, str(entry.get("alias") or ""))
+                    entry["alias"] = clean_new
+                    entry["aliasSource"] = "explicit"
+                    entry["aliasManual"] = True
 
-            if hermes_session_id:
+            ids: list[str] = []
+            if isinstance(hermes_session_id, list):
+                ids.extend(str(s) for s in hermes_session_id if s)
+            elif isinstance(hermes_session_id, str) and hermes_session_id.strip():
+                ids.append(hermes_session_id.strip())
+            for s in hermes_session_ids or []:
+                if isinstance(s, str) and s.strip():
+                    ids.append(s.strip())
+            if ids:
                 sessions = entry.setdefault("hermesSessions", [])
+                if not isinstance(sessions, list):
+                    sessions = []
+                    entry["hermesSessions"] = sessions
                 if bind:
-                    if hermes_session_id not in sessions:
-                        sessions.append(hermes_session_id)
+                    for sid in ids:
+                        if sid not in sessions:
+                            sessions.append(sid)
                 else:
-                    entry["hermesSessions"] = [s for s in sessions if s != hermes_session_id]
+                    entry["hermesSessions"] = [s for s in sessions if s not in set(ids)]
 
             self._save_unlocked(data)
             return dict(entry)
 
-    def touch(self, thread_id: str, hermes_session_id: str | None = None) -> None:
+    def touch(
+        self,
+        thread_id: str,
+        hermes_session_id: str | list[str] | None = None,
+        *,
+        hermes_session_ids: list[str] | None = None,
+    ) -> None:
         with self._lock:
             data = self._load_unlocked()
             entry = data["threads"].get(thread_id)
             if not entry:
                 return
             entry["lastActiveAt"] = _now_iso()
-            if hermes_session_id:
+            ids: list[str] = []
+            if isinstance(hermes_session_id, str) and hermes_session_id.strip():
+                ids.append(hermes_session_id.strip())
+            elif isinstance(hermes_session_id, list):
+                ids.extend(str(s) for s in hermes_session_id if s)
+            ids.extend(str(s) for s in (hermes_session_ids or []) if s)
+            if ids:
                 sessions = entry.setdefault("hermesSessions", [])
-                if hermes_session_id not in sessions:
-                    sessions.append(hermes_session_id)
+                if not isinstance(sessions, list):
+                    sessions = []
+                    entry["hermesSessions"] = sessions
+                for sid in ids:
+                    if sid not in sessions:
+                        sessions.append(sid)
             self._save_unlocked(data)
 
     def mark_archived(self, thread_ids: list[str], archived: bool = True) -> None:
@@ -2588,9 +3660,7 @@ class RegistryStore:
         eff_ttl = int(ttl_days) if ttl_days is not None else int(entry.get("ttlDays") or settings.get("ttlDays", DEFAULT_TTL_DAYS))
         last_ts = _parse_iso_ts(entry.get("lastActiveAt")) or _parse_iso_ts(entry.get("createdAt")) or now_ts
         age_days = max(0.0, (now_ts - last_ts) / 86400.0)
-        expired = False
-        if eff_ttl > 0 and not entry.get("archived"):
-            expired = age_days >= eff_ttl
+        expired = bool(eff_ttl > 0 and not entry.get("archived") and age_days >= eff_ttl)
         return {"ageDays": round(age_days, 2), "expired": expired, "ttlDays": eff_ttl}
 
     def list_entries(
@@ -2598,47 +3668,73 @@ class RegistryStore:
         *,
         workspace: str | None = None,
         hermes_session_id: str | None = None,
+        hermes_session_ids: list[str] | tuple[str, ...] | None = None,
         ttl_days: int | None = None,
         include_archived: bool = False,
         only_bound: bool = False,
         search: str | None = None,
+        cwd: str | None = None,
+        project_id: str | None = None,
     ) -> dict[str, Any]:
         now_ts = time.time()
         norm_ws = normalize_path(workspace)
         q = (search or "").strip().lower()
+        ids: list[str] = []
+        if hermes_session_id:
+            ids.append(str(hermes_session_id))
+        for sid in hermes_session_ids or []:
+            if sid and str(sid) not in ids:
+                ids.append(str(sid))
 
         with self._lock:
             data = self._load_unlocked()
             eff_ttl = int(ttl_days) if ttl_days is not None else int(data["settings"].get("ttlDays", DEFAULT_TTL_DAYS))
             all_entries = [dict(e) for e in data["threads"].values()]
 
+        counts = {
+            "current": 0,
+            "project": 0,
+            "other": 0,
+            "all": 0,
+            "active": 0,
+            "expired": 0,
+            "archived": 0,
+            "children": 0,
+            "total": len(all_entries),
+        }
         items: list[dict[str, Any]] = []
-        expired_count = 0
-        bound_count = 0
-
         for entry in all_entries:
-            is_arch = bool(entry.get("archived"))
-            if is_arch and not include_archived:
+            cls = classify_entry(
+                entry,
+                now_ts=now_ts,
+                ttl_days=eff_ttl,
+                hermes_session_ids=ids,
+                cwd=cwd,
+                workspace=workspace,
+                project_id=project_id,
+            )
+            cat = cls["category"]
+            if cat == "child":
+                counts["children"] += 1
                 continue
-
-            sessions = entry.get("hermesSessions") or []
-            bound = bool(hermes_session_id and hermes_session_id in sessions)
-            if bound:
-                bound_count += 1
-            if only_bound and not bound:
+            if cat == "archived":
+                counts["archived"] += 1
+                if not include_archived:
+                    continue
+            elif cat == "expired":
+                counts["expired"] += 1
+            elif cat in ("current", "project", "other"):
+                counts[cat] += 1
+            counts["all"] = counts["current"] + counts["project"] + counts["other"]
+            counts["active"] = counts["all"]
+            if cat == "archived":
                 continue
-
+            if only_bound and not cls["bound"]:
+                continue
             if norm_ws:
                 entry_ws = normalize_path(entry.get("workspaceRoot"))
                 if entry_ws != norm_ws:
                     continue
-
-            last_ts = _parse_iso_ts(entry.get("lastActiveAt")) or _parse_iso_ts(entry.get("createdAt")) or now_ts
-            age_days = max(0.0, (now_ts - last_ts) / 86400.0)
-            expired = bool(eff_ttl > 0 and not is_arch and age_days >= eff_ttl)
-            if expired:
-                expired_count += 1
-
             if q:
                 hay = " ".join([
                     str(entry.get("alias", "")),
@@ -2650,29 +3746,80 @@ class RegistryStore:
                 ]).lower()
                 if q not in hay:
                     continue
-
             items.append({
                 **entry,
-                "boundToSession": bound,
-                "expired": expired,
-                "ageDays": round(age_days, 2),
+                "boundToSession": bool(cls["bound"]),
+                "boundSessionIds": list(cls["boundSessionIds"]),
+                "expired": bool(cls["expired"]),
+                "ageDays": cls["ageDays"],
                 "ttlDays": eff_ttl,
+                "category": cat,
+                "isChild": False,
+                "sameProject": bool(cls["sameProject"]),
                 "webUrl": thread_web_url(entry.get("threadId", "")),
             })
 
+        if include_archived:
+            for entry in all_entries:
+                cls = classify_entry(
+                    entry, now_ts=now_ts, ttl_days=eff_ttl, hermes_session_ids=ids,
+                    cwd=cwd, workspace=workspace, project_id=project_id,
+                )
+                if cls["category"] != "archived":
+                    continue
+                if q and q not in " ".join(str(entry.get(k, "")) for k in ("alias", "threadId", "title", "projectName", "model")).lower():
+                    continue
+                items.append({
+                    **entry,
+                    "boundToSession": bool(cls["bound"]),
+                    "boundSessionIds": list(cls["boundSessionIds"]),
+                    "expired": False,
+                    "ageDays": cls["ageDays"],
+                    "ttlDays": eff_ttl,
+                    "category": "archived",
+                    "isChild": False,
+                    "sameProject": bool(cls["sameProject"]),
+                    "webUrl": thread_web_url(entry.get("threadId", "")),
+                })
+
+        order = {"current": 0, "project": 1, "other": 2, "expired": 3, "archived": 4}
         items.sort(key=lambda x: (
-            0 if x["boundToSession"] else 1,
+            order.get(x.get("category"), 5),
             1 if x.get("archived") else 0,
             -(_parse_iso_ts(x.get("lastActiveAt")) or 0.0),
         ))
         return {
             "items": items,
-            "expiredCount": expired_count,
-            "boundCount": bound_count,
+            "counts": counts,
+            "expiredCount": counts["expired"],
+            "boundCount": counts["current"],
             "ttlDays": eff_ttl,
         }
 
 
+_REGISTRIES: dict[str, RegistryStore] = {}
+_REGISTRIES_LOCK = threading.Lock()
+
+
+def get_registry(home: str | Path | None = None) -> RegistryStore:
+    target = Path(home) if home is not None else hermes_home()
+    key = str(target.resolve())
+    with _REGISTRIES_LOCK:
+        reg = _REGISTRIES.get(key)
+        if reg is None:
+            reg = RegistryStore(path=registry_file(target))
+            _REGISTRIES[key] = reg
+        return reg
+
+
+class _RegistryProxy:
+    """Backward-compatible dynamic proxy resolving the current profile's registry per call."""
+
+    def __getattr__(self, name: str):
+        return getattr(get_registry(), name)
+
+
+registry = _RegistryProxy()
 registry = RegistryStore()
 
 
@@ -2680,17 +3827,52 @@ registry = RegistryStore()
 # Project Matching & Hermes Session Workspace Resolution (Sync & Async)
 # ---------------------------------------------------------------------------
 
-ORCHESTRATE_MARKER = "[t3agents-orchestrate]"
+ORCHESTRATE_MARKER = "T3Agents dispatch guidance (visible instructions):"
 
 
 _PLUGIN_CTX: Any = None
+_PLUGIN_CTX_VAR: contextvars.ContextVar[Any] = contextvars.ContextVar("t3agents_plugin_ctx", default=None)
+
+
+def _home_from_data_dir(data_dir: Any) -> Path | None:
+    try:
+        raw = str(data_dir or "").strip()
+        if not raw:
+            return None
+        p = Path(raw)
+        # PluginState.data_dir is <home>/plugin-data/<namespace>; parent.parent is <home>.
+        if p.parent.parent.name.lower() == str(p.parent.parent.name) and p.parent.name == "plugin-data":
+            return p.parent.parent
+        if p.parent.name == "plugin-data":
+            return p.parent.parent
+        return None
+    except Exception:
+        return None
 
 
 def set_plugin_context(ctx: Any) -> None:
-    """Remember the host PluginContext (set from ``register(ctx)``) so session helpers below can
-    read the calling session's cwd through the public ``ctx.session_cwd()`` plugin API."""
+    """Remember the host PluginContext and bind this execution context to its profile home."""
     global _PLUGIN_CTX
     _PLUGIN_CTX = ctx
+    try:
+        _PLUGIN_CTX_VAR.set(ctx)
+    except Exception:
+        pass
+    if ctx is None:
+        return
+    try:
+        state = getattr(ctx, "state", None)
+        data_dir = getattr(state, "data_dir", None) if state is not None else None
+        home = _home_from_data_dir(data_dir)
+        if home is not None:
+            set_profile_home(home)
+    except Exception:
+        pass
+
+
+def _active_plugin_ctx() -> Any:
+    ctx = _PLUGIN_CTX_VAR.get()
+    return ctx if ctx is not None else _PLUGIN_CTX
 
 
 def _hermes_install_root() -> Path | None:
@@ -2744,37 +3926,105 @@ def _is_unsuitable_workspace(path: str | None) -> bool:
     return _is_hermes_install_tree(s)
 
 
-def current_hermes_session_id() -> str | None:
-    """Return the calling Hermes session's canonical ID when invoked inside a turn/command."""
+def current_hermes_session_ids() -> dict[str, Any]:
+    """Collect every candidate Hermes session alias from the public gateway session scope."""
+    platform = chat_id = sid = skey = ui_id = ""
     try:
         from gateway.session_context import get_session_env  # type: ignore
 
-        platform = (get_session_env("HERMES_SESSION_PLATFORM", "") or "").strip()
-        if platform == "local":
-            cid = (get_session_env("HERMES_SESSION_CHAT_ID", "") or "").strip()
-            if cid:
-                return cid
-        sid = (get_session_env("HERMES_SESSION_ID", "") or "").strip()
-        if sid:
-            return sid
-        skey = (get_session_env("HERMES_SESSION_KEY", "") or "").strip()
-        if skey:
-            return skey
+        platform = str(get_session_env("HERMES_SESSION_PLATFORM", "") or "").strip()
+        chat_id = str(get_session_env("HERMES_SESSION_CHAT_ID", "") or "").strip()
+        sid = str(get_session_env("HERMES_SESSION_ID", "") or "").strip()
+        skey = str(get_session_env("HERMES_SESSION_KEY", "") or "").strip()
+        ui_id = str(get_session_env("HERMES_UI_SESSION_ID", "") or "").strip()
     except Exception:
         pass
-    return None
+    primary = ""
+    if platform == "local" and chat_id:
+        primary = chat_id
+    elif sid:
+        primary = sid
+    elif skey:
+        primary = skey
+    elif chat_id:
+        primary = chat_id
+    elif ui_id:
+        primary = ui_id
+    ids: list[str] = []
+    for val in (primary, sid, skey, chat_id, ui_id):
+        if val and val not in ids:
+            ids.append(val)
+    return {
+        "ids": ids,
+        "primary": primary or None,
+        "platform": platform,
+        "sessionId": sid,
+        "sessionKey": skey,
+        "chatId": chat_id,
+        "uiSessionId": ui_id,
+    }
+
+
+def current_hermes_session_id() -> str | None:
+    """Return the calling Hermes session's primary canonical ID (backward compatible)."""
+    return current_hermes_session_ids().get("primary")
+
+
+def resolve_session_aliases(home: Path | None = None, candidate_ids: list[str] | tuple[str, ...] | None = None) -> list[str]:
+    """Expand candidate session IDs to all known aliases via read-only state.db lookup."""
+    ids: list[str] = []
+    for sid in candidate_ids or []:
+        s = str(sid or "").strip()
+        if s and s not in ids:
+            ids.append(s)
+    if not ids:
+        return []
+    base = Path(home) if home else hermes_home()
+    sdb = base / "state.db"
+    if not sdb.is_file():
+        return ids
+    con = None
+    try:
+        con = sqlite3.connect(f"file:{sdb}?mode=ro", uri=True, timeout=2.0)
+        cur = con.cursor()
+        try:
+            cols = [r[1] for r in cur.execute("PRAGMA table_info(sessions)").fetchall()]
+        except Exception:
+            cols = ["id", "session_key", "chat_id"]
+        if not cols:
+            return ids
+        search_cols = [c for c in ("id", "session_key", "chat_id") if c in cols]
+        if not search_cols:
+            return ids
+        select_cols = [c for c in ("id", "session_key", "chat_id") if c in cols]
+        where = " OR ".join(f"{c} = ?" for c in search_cols)
+        for sid in list(ids):
+            try:
+                rows = cur.execute(
+                    f"SELECT {', '.join(select_cols)} FROM sessions WHERE {where} LIMIT 20",
+                    tuple([sid] * len(search_cols)),
+                ).fetchall()
+            except Exception:
+                rows = []
+            for row in rows:
+                for val in row:
+                    v = str(val or "").strip()
+                    if v and v not in ids:
+                        ids.append(v)
+    except Exception:
+        pass
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+    return ids
 
 
 def _current_hermes_session_key() -> str | None:
-    try:
-        from gateway.session_context import get_session_env  # type: ignore
-
-        skey = (get_session_env("HERMES_SESSION_KEY", "") or "").strip()
-        if skey:
-            return skey
-    except Exception:
-        pass
-    return None
+    info = current_hermes_session_ids()
+    return info.get("sessionKey") or None
 
 
 def _lookup_session_row(
@@ -2927,7 +4177,7 @@ def _runtime_session_cwd() -> str | None:
     ``_is_unsuitable_workspace``.
     """
     val = ""
-    ctx = _PLUGIN_CTX
+    ctx = _active_plugin_ctx()
     if ctx is not None:
         try:
             getter = getattr(ctx, "session_cwd", None)
@@ -2959,7 +4209,7 @@ def resolve_session_workspace(
       5. `terminal.cwd` from `$HERMES_HOME/config.yaml`.
       6. `Path.home()` (Hermes default agent workspace).
     """
-    home_dir = hermes_home or HERMES_HOME
+    home_dir = Path(hermes_home) if hermes_home else globals()["hermes_home"]()
 
     if workspace and workspace.strip() and not _is_unsuitable_workspace(workspace):
         expanded = os.path.expandvars(os.path.expanduser(workspace.strip()))
@@ -3009,41 +4259,34 @@ def build_orchestration_note(
     workspace: str | None = None,
     hermes_session_id: str | None = None,
 ) -> str:
-    """Build the hidden agentNote instructing the main Agent to craft a clean prompt before dispatching."""
+    """Visible delegation guidance (never hidden; never instructs automatic memory/skill writes)."""
     if mode == "send":
-        target_line = f"- 目标动作: 复用已有子 Agent，使用 `local_t3_send(target=\"{target_or_agent}\", ...)`。"
+        target_line = f"- Action: reuse the existing subagent via local_t3_send(target=\"{target_or_agent}\", ...)."
     elif target_or_agent:
-        target_line = f"- 目标动作: 派发新子 Agent，优先使用 `agent=\"{target_or_agent}\"`（除非用户明确要求其他引擎）。"
+        target_line = f"- Action: dispatch a new subagent, preferring agent=\"{target_or_agent}\" unless the user asks for another engine."
     else:
-        target_line = "- 目标动作: 派发新子 Agent（根据用户需求或默认规则选择 `agent`）。"
-
+        target_line = "- Action: dispatch a new subagent and choose the engine from the user's request or defaults."
     ctx_bits: list[str] = []
     if workspace:
         ctx_bits.append(f'workspace="{workspace}"')
     if hermes_session_id:
         ctx_bits.append(f'hermes_session_id="{hermes_session_id}"')
-    ctx_line = f"- 当前会话上下文: {', '.join(ctx_bits)}。" if ctx_bits else "- 当前会话上下文: 未提供显式 workspace/session（后端将自动绑定当前会话项目或 Hermes 工作区）。"
-
+    ctx_line = (
+        f"- Session context: {', '.join(ctx_bits)}."
+        if ctx_bits
+        else "- Session context: automatic workspace/session binding will be used."
+    )
     lines = [
         ORCHESTRATE_MARKER,
-        "用户正在通过 t3agents 委派本地 T3 Code 子 Agent。**严禁**把用户的原始口语/调度指令原样透传给子 Agent！",
         target_line,
         ctx_line,
-        "请严格按以下步骤执行（对齐 T3 Code 原生 `delegate_task` 规范 + Hermes 质量约束）：",
-        "1. 解析用户需求中的调度元参数：引擎（agent，如 agy/pi/cc/codex）、模型（model，如 gemini-4-hydrogen / hydrogen / sonnet / opus）、思考等级（thinking_level，如 low/medium/high/xhigh/off）、运行模式或工作区路径。若不确定精确模型 ID 或思考等级可选项，先调用一次 `local_t3_providers(agent=...)` 核对；不要凭空猜测或静默改换用户指定的模型。",
-        "2. 由你作为主 Agent 先编写一条清晰、自包含、可直接执行的子 Agent 任务提示词 `message`：",
-        "   - 子 Agent **没有任何父对话历史**，必须在 `message` 中提供完成任务所需的完整背景、路径、约束与输出要求。",
-        "   - 剔除“唤起一个子agent”“用 hydrogen+medium 模型”等给你的调度元指令，只保留子 Agent 真正要完成的目标。",
-        "   - **显式输出语言与格式**：默认注明期望的回复语言与交付格式（如简体中文，除非用户另行指定）。",
-        "   - **可验证汇报**：涉及改文件、跑命令或外部写入时，要求子 Agent 返回可验证依据（具体文件路径、命令结果/退出码、链接或 ID）。",
-        "   - **越权边界**：不可逆或对外发布类的最终动作，要求子 Agent 默认先汇报结果，由你确认后再执行。",
-        "   - **严禁**在 `message` 中写入任何明文密钥、密码、API key 或令牌。",
-        "   - **反哺沉淀（仅复杂任务）**：若是较复杂的排错或探索任务，要求子 Agent 末尾顺带附一句「关键发现 / 踩坑点」（简单任务无需附加）。",
-        "   - 除非用户明确要求嵌套派发多层子 Agent，否则必须在 `message` 末尾明确附加约束：『请直接由你自己完成此任务，不要再额外创建或派发任何子 Agent。』",
-        "   - 提供简洁准确的 `title`（不含调度元指令），并**始终提供一个简短、概括任务的 `alias`**（2–3 个英文小写短词 kebab-case，如 `comm-test`、`fix-login`、`ui-polish`，≤16 字符，不含 `t3:` 前缀或引擎/模型名）。",
-        "3. 调用 `local_t3_dispatch`（复用时调用 `local_t3_send`），显式传入 `agent`、`model`、`thinking_level`、`alias`、`message`、`title`（以及上述 `workspace` / `hermes_session_id`）。若返回 `fallbackNotices` 非空，必须在回复中明确说明发生了哪项回退及实际生效值。",
-        "4. 收到结果后，将子 Agent 的“已完成”视为自述而非已验证事实，涉及高风险变更或外部副作用时由你核验关键依据；若包含可复用的流程、坑点或稳定环境事实，按需用 `local_t3_read` 补看关键步骤并更新 `memory` 或 `skill_manage`（忽略一次性日志，严禁写入凭据）。",
-        "5. 最终回复中单独一行原样输出返回的 `cardDirective`（`::t3agents{...}`），并用简体中文简要汇报结果（不要向用户复述本内部指令）。",
+        "Follow these visible rules:",
+        "1. Parse engine, model, thinking level, runtime mode, and workspace from the user's request. Use local_t3_providers(agent=...) if unsure about model IDs or thinking values.",
+        "2. Write a self-contained task prompt for the subagent (it has no parent chat history): include background, paths, constraints, expected output language/format, verifiable evidence for file/command changes, and a reminder not to include plaintext secrets.",
+        "3. Default runtime mode is approval-required. Only choose full-access when the user explicitly asks and confirms it; otherwise leave it unset or safe.",
+        "4. Provide a concise title and a short task alias (2-3 lowercase kebab-case words, <=16 chars). Call local_t3_dispatch (or local_t3_send when reusing).",
+        "5. Report fallbackNotices if present. Do not write to memory or skill_manage during dispatch; distillation is a separate read-only review that requires explicit user confirmation before any write.",
+        "6. Output the returned cardDirective on its own line.",
     ]
     return "\n".join(lines)
 
@@ -3309,6 +4552,21 @@ def parse_thread_activity(raw: dict[str, Any]) -> dict[str, Any]:
             if not any(c["threadId"] == ch["threadId"] for c in children):
                 children.append(ch)
 
+    # Preserve per-item position/truncation metadata (full text is never sliced here).
+    meta_by_id: dict[str, dict[str, Any]] = {}
+    for idx, item in enumerate(items):
+        if isinstance(item, dict):
+            iid = str(item.get("id") or item.get("itemId") or f"item-{idx}")
+            meta_by_id[iid] = {
+                "position": item.get("position") if item.get("position") is not None else idx,
+                "truncated": bool(item.get("truncated") or item.get("textTruncated")),
+            }
+    for entry in entries:
+        meta = meta_by_id.get(str(entry.get("id")))
+        if meta:
+            entry.setdefault("position", meta["position"])
+            entry["truncated"] = bool(entry.get("truncated") or meta["truncated"])
+
     model_sel = thread_obj.get("modelSelection") if isinstance(thread_obj.get("modelSelection"), dict) else {}
     try:
         run_count = int(thread_obj.get("runCount", raw.get("runCount")) or 0)
@@ -3334,6 +4592,367 @@ def parse_thread_activity(raw: dict[str, Any]) -> dict[str, Any]:
         "parent": thread_obj.get("parentThreadId") or raw.get("parentThreadId") or raw.get("parent") or None,
         "pendingRequests": raw.get("pendingRequests") or [],
     }
+
+
+def merge_activity_entries(existing: list[dict[str, Any]], incoming: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge/dedupe activity entries from multiple pages, keeping stable order."""
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in list(existing or []) + list(incoming or []):
+        if not isinstance(item, dict):
+            continue
+        iid = item.get("id")
+        if iid:
+            key = str(iid)
+        else:
+            key = f"{item.get('position')}|{item.get('kind')}|{item.get('timestamp')}|{str(item.get('text') or '')[:80]}"
+        if key in seen:
+            # Prefer the incoming (newer) copy with fuller text/status.
+            for idx, prev in enumerate(merged):
+                if str(prev.get("id")) == str(iid) and iid:
+                    merged[idx] = item
+                    break
+            continue
+        seen.add(key)
+        merged.append(item)
+
+    def sort_key(e: dict[str, Any]):
+        pos = e.get("position")
+        ts = e.get("timestamp") or ""
+        return (
+            pos if isinstance(pos, (int, float)) else 10**9,
+            str(ts),
+        )
+
+    try:
+        merged.sort(key=sort_key)
+    except Exception:
+        pass
+    return merged
+
+
+def _raw_activity_items(raw: dict[str, Any]) -> list[Any]:
+    for key in ("activity", "items", "entries", "messages", "events"):
+        val = raw.get(key)
+        if isinstance(val, list):
+            return val
+    return []
+
+
+def _extract_pagination(raw: dict[str, Any], entries: list[dict[str, Any]]) -> dict[str, Any]:
+    pag = raw.get("pagination") if isinstance(raw.get("pagination"), dict) else {}
+
+    def pick(*keys: str):
+        for source in (pag, raw):
+            for key in keys:
+                if key in source and source.get(key) is not None:
+                    return source.get(key)
+        return None
+
+    positions = [e.get("position") for e in entries if isinstance(e.get("position"), (int, float))]
+    oldest = pick("oldestPosition", "startPosition")
+    newest = pick("newestPosition", "endPosition")
+    if oldest is None and positions:
+        oldest = min(positions)
+    if newest is None and positions:
+        newest = max(positions)
+    next_before = pick("nextBeforePosition", "next_before_position")
+    next_after = pick("nextAfterPosition", "next_after_position")
+    has_older_raw = pick("hasMoreOlder", "has_more_older")
+    has_newer_raw = pick("hasMoreNewer", "has_more_newer")
+    has_more = pick("hasMore", "has_more")
+    has_older = bool(has_older_raw) if has_older_raw is not None else bool(has_more or next_before is not None)
+    has_newer = bool(has_newer_raw) if has_newer_raw is not None else False
+    return {
+        "hasMoreOlder": has_older,
+        "hasMoreNewer": has_newer,
+        "nextBeforePosition": next_before,
+        "nextAfterPosition": next_after,
+        "oldestPosition": oldest,
+        "newestPosition": newest,
+        "truncatedItemIds": [],
+    }
+
+
+def _build_read_result(
+    raw: dict[str, Any],
+    *,
+    warnings: list[str] | None = None,
+    limit_applied: int | None = None,
+    max_chars_applied: int | None = None,
+) -> dict[str, Any]:
+    parsed = parse_thread_activity(raw)
+    pagination = _extract_pagination(raw, parsed.get("entries") or [])
+    return {
+        "raw": raw,
+        "parsed": parsed,
+        "entries": parsed.get("entries") or [],
+        "messages": parsed.get("messages") or [],
+        "latestAssistantText": parsed.get("latestAssistantText") or "",
+        "children": parsed.get("children") or [],
+        "parent": parsed.get("parent"),
+        "pendingRequests": parsed.get("pendingRequests") or [],
+        "status": parsed.get("status", "idle"),
+        "pagination": pagination,
+        "warnings": list(warnings or []),
+        "limitApplied": limit_applied,
+        "maxCharsPerItemApplied": max_chars_applied,
+    }
+
+
+def _normalize_read_params(
+    *,
+    limit: Any = 100,
+    view: str = "activity",
+    before_position: Any = None,
+    after_position: Any = None,
+    run_limit: Any = 50,
+    max_chars_per_item: Any = 20000,
+    item_id: str | None = None,
+    text_offset: Any = None,
+) -> tuple[dict[str, Any], list[str], int, int]:
+    warnings: list[str] = []
+    try:
+        lim = int(limit) if limit is not None else 100
+    except (TypeError, ValueError):
+        lim = 100
+    if lim < 1 or lim > 100:
+        warnings.append(f"limit clamped to 1..100 (requested {limit})")
+        lim = min(max(lim, 1), 100)
+    try:
+        rlim = int(run_limit) if run_limit is not None else 50
+    except (TypeError, ValueError):
+        rlim = 50
+    if rlim < 1 or rlim > 50:
+        warnings.append(f"run_limit clamped to 1..50 (requested {run_limit})")
+        rlim = min(max(rlim, 1), 50)
+    try:
+        max_chars = int(max_chars_per_item) if max_chars_per_item is not None else 20000
+    except (TypeError, ValueError):
+        max_chars = 20000
+    if max_chars < 1 or max_chars > 20000:
+        warnings.append(f"max_chars_per_item clamped to 1..20000 (requested {max_chars_per_item})")
+        max_chars = min(max(max_chars, 1), 20000)
+    args: dict[str, Any] = {"view": view or "activity", "limit": lim, "runLimit": rlim, "maxCharsPerItem": max_chars}
+    if before_position is not None:
+        try:
+            bp = int(before_position)
+            if bp < 0:
+                warnings.append("before_position must be >= 0; ignored")
+            else:
+                args["beforePosition"] = bp
+        except (TypeError, ValueError):
+            warnings.append("before_position must be an integer; ignored")
+    if after_position is not None:
+        try:
+            ap = int(after_position)
+            if ap < -1:
+                warnings.append("after_position must be >= -1; ignored")
+            else:
+                args["afterPosition"] = ap
+        except (TypeError, ValueError):
+            warnings.append("after_position must be an integer; ignored")
+    if item_id:
+        args["itemId"] = str(item_id)
+    if text_offset is not None:
+        try:
+            to = int(text_offset)
+            if to >= 0:
+                args["textOffset"] = to
+        except (TypeError, ValueError):
+            warnings.append("text_offset must be a non-negative integer; ignored")
+    return args, warnings, lim, max_chars
+
+
+def _item_text_for_chunk(item: dict[str, Any]) -> str:
+    if isinstance(item.get("text"), str):
+        return item["text"]
+    return _extract_text_from_parts(item)
+
+
+def _needs_chunk_expansion(item: dict[str, Any], text: str, max_chars: int) -> bool:
+    trunc_flag = item.get("truncated") if "truncated" in item else item.get("textTruncated")
+    if trunc_flag is True:
+        return True
+    if trunc_flag is False:
+        return False
+    return len(text) >= max_chars
+
+
+def _expand_truncated_items_sync(
+    raw: dict[str, Any],
+    *,
+    thread_id: str,
+    view: str,
+    max_chars: int,
+    warnings: list[str],
+) -> list[str]:
+    expanded: list[str] = []
+    items = _raw_activity_items(raw)
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        iid = item.get("id") or item.get("itemId")
+        text = _item_text_for_chunk(item)
+        if not iid or not _needs_chunk_expansion(item, text, max_chars):
+            continue
+        collected = text
+        chunks = 1
+        truncated_hit = False
+        while chunks < 50 and len(collected) < 1_000_000:
+            try:
+                cont_args = {
+                    "threadId": thread_id,
+                    "view": view,
+                    "limit": 1,
+                    "maxCharsPerItem": max_chars,
+                    "item_id": str(iid),
+                    "text_offset": len(collected),
+                }
+                cont_raw = call_tool_sync("t3_thread_read", cont_args)
+            except Exception:
+                warnings.append(f"chunk read failed for item {iid}")
+                break
+            cont_items = _raw_activity_items(cont_raw)
+            cont_item = next(
+                (c for c in cont_items if isinstance(c, dict) and str(c.get("id") or c.get("itemId") or "") == str(iid)),
+                cont_items[0] if cont_items and isinstance(cont_items[0], dict) else None,
+            )
+            if not cont_item:
+                break
+            piece = _item_text_for_chunk(cont_item)
+            if not piece:
+                break
+            collected += piece
+            chunks += 1
+            flag = cont_item.get("truncated") if "truncated" in cont_item else cont_item.get("textTruncated")
+            if flag is False:
+                break
+            if flag is not True and len(piece) < max_chars:
+                break
+        else:
+            truncated_hit = True
+        if len(collected) >= 1_000_000 or chunks >= 50:
+            truncated_hit = True
+        item["text"] = collected
+        item["truncated"] = truncated_hit
+        expanded.append(str(iid))
+    return expanded
+
+
+async def _expand_truncated_items_async(
+    raw: dict[str, Any],
+    *,
+    thread_id: str,
+    view: str,
+    max_chars: int,
+    warnings: list[str],
+) -> list[str]:
+    expanded: list[str] = []
+    items = _raw_activity_items(raw)
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        iid = item.get("id") or item.get("itemId")
+        text = _item_text_for_chunk(item)
+        if not iid or not _needs_chunk_expansion(item, text, max_chars):
+            continue
+        collected = text
+        chunks = 1
+        truncated_hit = False
+        while chunks < 50 and len(collected) < 1_000_000:
+            try:
+                cont_args = {
+                    "threadId": thread_id,
+                    "view": view,
+                    "limit": 1,
+                    "maxCharsPerItem": max_chars,
+                    "item_id": str(iid),
+                    "text_offset": len(collected),
+                }
+                cont_raw = await call_tool_async("t3_thread_read", cont_args)
+            except Exception:
+                warnings.append(f"chunk read failed for item {iid}")
+                break
+            cont_items = _raw_activity_items(cont_raw)
+            cont_item = next(
+                (c for c in cont_items if isinstance(c, dict) and str(c.get("id") or c.get("itemId") or "") == str(iid)),
+                cont_items[0] if cont_items and isinstance(cont_items[0], dict) else None,
+            )
+            if not cont_item:
+                break
+            piece = _item_text_for_chunk(cont_item)
+            if not piece:
+                break
+            collected += piece
+            chunks += 1
+            flag = cont_item.get("truncated") if "truncated" in cont_item else cont_item.get("textTruncated")
+            if flag is False:
+                break
+            if flag is not True and len(piece) < max_chars:
+                break
+        else:
+            truncated_hit = True
+        if len(collected) >= 1_000_000 or chunks >= 50:
+            truncated_hit = True
+        item["text"] = collected
+        item["truncated"] = truncated_hit
+        expanded.append(str(iid))
+    return expanded
+
+
+def read_thread_activity(
+    thread_id: str,
+    *,
+    view: str = "activity",
+    limit: int = 100,
+    before_position: Any = None,
+    after_position: Any = None,
+    run_limit: int = 50,
+    max_chars_per_item: int = 20000,
+    item_id: str | None = None,
+    text_offset: Any = None,
+) -> dict[str, Any]:
+    """Paginated + chunk-complete activity reader (sync)."""
+    args, warnings, lim, max_chars = _normalize_read_params(
+        limit=limit, view=view, before_position=before_position, after_position=after_position,
+        run_limit=run_limit, max_chars_per_item=max_chars_per_item, item_id=item_id, text_offset=text_offset,
+    )
+    args["threadId"] = thread_id
+    raw = call_tool_sync("t3_thread_read", args)
+    expanded = _expand_truncated_items_sync(
+        raw, thread_id=thread_id, view=args["view"], max_chars=max_chars, warnings=warnings
+    )
+    result = _build_read_result(raw, warnings=warnings, limit_applied=lim, max_chars_applied=max_chars)
+    result["pagination"]["truncatedItemIds"] = expanded
+    return result
+
+
+async def read_thread_activity_async(
+    thread_id: str,
+    *,
+    view: str = "activity",
+    limit: int = 100,
+    before_position: Any = None,
+    after_position: Any = None,
+    run_limit: int = 50,
+    max_chars_per_item: int = 20000,
+    item_id: str | None = None,
+    text_offset: Any = None,
+) -> dict[str, Any]:
+    """Paginated + chunk-complete activity reader (async)."""
+    args, warnings, lim, max_chars = _normalize_read_params(
+        limit=limit, view=view, before_position=before_position, after_position=after_position,
+        run_limit=run_limit, max_chars_per_item=max_chars_per_item, item_id=item_id, text_offset=text_offset,
+    )
+    args["threadId"] = thread_id
+    raw = await call_tool_async("t3_thread_read", args)
+    expanded = await _expand_truncated_items_async(
+        raw, thread_id=thread_id, view=args["view"], max_chars=max_chars, warnings=warnings
+    )
+    result = _build_read_result(raw, warnings=warnings, limit_applied=lim, max_chars_applied=max_chars)
+    result["pagination"]["truncatedItemIds"] = expanded
+    return result
 
 
 def build_sync_summary(meta: dict[str, Any], parsed: dict[str, Any], max_chars: int = 2400) -> str:
@@ -3367,7 +4986,9 @@ def build_sync_summary(meta: dict[str, Any], parsed: dict[str, Any], max_chars: 
 # T3 Browser Auto-Pairing & 30-Day Expiry Detection
 # ---------------------------------------------------------------------------
 
-BROWSER_PAIR_LABEL = "hermes-t3agents-browser"
+def _browser_pair_label() -> str:
+    base = "hermes-t3agents-browser"
+    return base if profile_label() == "default" else f"{base}-{profile_key()}"
 BROWSER_PAIR_EXPIRY_BUFFER_S = 24 * 3600  # auto-reconnect within 24h of 30-day expiry
 _BROWSER_PAIR_LOCK = threading.Lock()
 _BROWSER_PAIR_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
@@ -3375,7 +4996,7 @@ _NO_WINDOW_FLAGS = int(getattr(subprocess, "CREATE_NO_WINDOW", 0) or 0)
 
 
 def _browser_pair_state_file() -> Path:
-    return REGISTRY_DIR / "browser-pairing.json"
+    return browser_pairing_file()
 
 
 def invalidate_browser_pairing_cache() -> None:
@@ -3577,7 +5198,7 @@ def get_browser_pairing_status(force: bool = False, cache_ttl_s: float = 60.0) -
     labeled = [
         s
         for s in cookie_sessions
-        if isinstance(s.get("client"), dict) and s["client"].get("label") == BROWSER_PAIR_LABEL
+        if isinstance(s.get("client"), dict) and s["client"].get("label") == _browser_pair_label()
     ]
     pool = labeled if labeled else cookie_sessions
 
@@ -3667,7 +5288,7 @@ def _revoke_stale_browser_pairings() -> int:
         for item in items:
             if not isinstance(item, dict):
                 continue
-            if item.get("label") != BROWSER_PAIR_LABEL:
+            if item.get("label") != _browser_pair_label():
                 continue
             pid = item.get("id")
             if not pid:
@@ -3685,7 +5306,12 @@ def _revoke_stale_browser_pairings() -> int:
 
 def prepare_browser_open(target_url: str | None = None, force_pair: bool = False) -> dict[str, Any]:
     """Return either a direct T3 URL (when paired) or a fresh one-time pairing URL."""
-    final_target = (target_url or "").strip() or WEB_BASE_URL
+    base = web_base_url()
+    requested_target = (target_url or "").strip()
+    if requested_target:
+        final_target = validate_loopback_url(requested_target, name="targetUrl")
+    else:
+        final_target = base
     status = get_browser_pairing_status(force=True)
     if not status.get("t3CliFound"):
         raise T3LocalError(503, "未找到本机 t3 CLI，无法自动生成 T3 浏览器配对链接。")
@@ -3711,9 +5337,9 @@ def prepare_browser_open(target_url: str | None = None, force_pair: bool = False
                 "--ttl",
                 "10m",
                 "--label",
-                BROWSER_PAIR_LABEL,
+                _browser_pair_label(),
                 "--base-url",
-                WEB_BASE_URL,
+                base,
                 "--json",
             ],
             timeout=10.0,
@@ -3735,8 +5361,9 @@ def prepare_browser_open(target_url: str | None = None, force_pair: bool = False
         cred = str(created.get("credential") or "").strip()
         if not cred:
             raise T3LocalError(502, "t3 auth pairing create 未返回 pairUrl 或 credential。")
-        pair_url = f"{WEB_BASE_URL}/pair#token={cred}"
+        pair_url = f"{base}/pair#token={cred}"
 
+    pair_url = validate_loopback_url(pair_url, name="pairUrl")
     invalidate_browser_pairing_cache()
     reason = "manual_repair" if force_pair else str(status.get("status") or "unpaired")
     return {

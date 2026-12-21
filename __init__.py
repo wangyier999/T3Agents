@@ -1,4 +1,4 @@
-"""t3agents Hermes Agent plugin — registers the `t3_local` toolset for dispatching,
+"""t3agents Hermes Agent plugin - registers the `t3_local` toolset for dispatching,
 configuring, messaging, reading, listing, and cleaning up local T3 Code sub-agents
 (e.g. Pi / Claude Code / Codex), plus `/t3` / `/t3-<abbr>` slash shortcuts.
 """
@@ -9,12 +9,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+from . import core
 from .core import (
     DEFAULT_TTL_DAYS,
     DRIVER_CLI_SPECS,
-    WEB_BASE_URL,
     T3LocalError,
-    _UNSET as THINKING_UNSET,
     _clean_agent_token,
     _provider_matches,
     agent_summary,
@@ -22,45 +21,95 @@ from .core import (
     build_thread_configure_selection,
     call_tool_sync,
     current_hermes_session_id,
+    current_hermes_session_ids,
     describe_thread_config,
     discover_and_sync_local_clis,
     find_or_create_project_sync,
     format_providers,
+    get_profile_settings,
+    get_registry,
+    hermes_home,
     installed_agent_summary,
+    is_profile_enabled,
     is_t3_service_reachable,
+    normalize_target,
+    options_to_dict,
     parse_thread_activity,
+    profile_key,
+    provider_catalog_signature,
     provider_short_name,
-    registry,
+    read_thread_activity,
+    refresh_t3_provider_catalog,
     resolve_agent_provider,
     resolve_dispatch_selection,
+    resolve_session_aliases,
     resolve_session_workspace,
     set_plugin_context,
+    suggest_task_alias_with_source,
     thread_web_url,
-    options_to_dict,
+    _UNSET as THINKING_UNSET,
 )
 
-version = "0.9.3"
+version = "0.10.0"
 _TOOLSET = "t3_local"
 _MISSING = object()
 _PLUGIN_CTX: Any = None
 
 
+def _require_profile_enabled() -> None:
+    if not is_profile_enabled():
+        raise T3LocalError(
+            423,
+            "T3Agents is disabled for this agent profile. Enable it in T3Agents settings.",
+            code="profile_disabled",
+        )
+
+
 def _safe_discover(force: bool = False) -> dict[str, Any]:
-    """Best-effort local CLI discovery + T3 auto-enable (never raises)."""
+    """Best-effort read-only local CLI discovery (never writes T3 settings)."""
     try:
-        return discover_and_sync_local_clis(auto_enable=True, force=force)
+        return discover_and_sync_local_clis(auto_enable=False, force=force)
     except Exception:
         return {
             "detected": None,
             "newlyEnabled": [],
+            "pendingEnable": [],
+            "pendingEnableDetails": [],
             "settingsUpdated": False,
+            "wouldUpdateSettings": False,
             "settingsPath": "",
             "installedDrivers": [],
         }
 
 
+def _allow_full_access(args: dict[str, Any] | None = None) -> bool:
+    try:
+        if bool(get_profile_settings().get("allowFullAccess")):
+            return True
+    except Exception:
+        pass
+    ctx = _PLUGIN_CTX
+    if ctx is not None and hasattr(ctx, "get_config"):
+        try:
+            if bool(ctx.get_config("allow_full_access", False)):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _default_safe_runtime_mode() -> str:
+    try:
+        mode = str(get_profile_settings().get("defaultRuntimeMode") or core.DEFAULT_RUNTIME_MODE)
+        if not core._is_elevated_mode(mode):
+            return mode
+    except Exception:
+        pass
+    return core.DEFAULT_RUNTIME_MODE
+
+
 def _live_providers_sync(timeout: float = 60.0) -> list[dict[str, Any]]:
-    """Fetch T3 capabilities enriched with cached local CLI detection."""
+    """Fetch T3 capabilities enriched with read-only cached local CLI detection."""
     scan = _safe_discover(force=False)
     caps = call_tool_sync("orchestrator_capabilities", {}, timeout=timeout)
     return format_providers(caps, detected_clis=scan.get("detected"))
@@ -75,6 +124,9 @@ def _json_err(exc: Exception) -> str:
     detail = getattr(exc, "detail", None)
     if isinstance(exc, T3LocalError) or (isinstance(status, int) and isinstance(detail, str)):
         payload: dict[str, Any] = {"ok": False, "status": status, "error": detail}
+        code = getattr(exc, "code", None)
+        if code:
+            payload["code"] = code
         extra = getattr(exc, "extra", None)
         if isinstance(extra, dict) and extra:
             merged = dict(extra)
@@ -96,7 +148,6 @@ def _str_arg(args: dict[str, Any], key: str, default: str = "") -> str:
 
 
 def _first_str(args: dict[str, Any], keys: tuple[str, ...], default: Any = None) -> Any:
-    """Return the first present key's string value (stripped); absent keys return default."""
     for key in keys:
         if key in args:
             val = args.get(key)
@@ -108,31 +159,107 @@ def _first_str(args: dict[str, Any], keys: tuple[str, ...], default: Any = None)
     return default
 
 
+def _session_ids_for(args: dict[str, Any] | None = None, *, include_current: bool = True) -> list[str]:
+    args = args or {}
+    ids: list[str] = []
+    for key in ("hermes_session_id", "hermesSessionId"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            ids.append(val.strip())
+    for key in ("hermes_session_ids", "hermesSessionIds"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            ids.append(val.strip())
+        elif isinstance(val, (list, tuple)):
+            ids.extend(str(x).strip() for x in val if isinstance(x, str) and x.strip())
+    if include_current:
+        try:
+            for sid in current_hermes_session_ids().get("ids") or []:
+                if sid and sid not in ids:
+                    ids.append(str(sid))
+        except Exception:
+            pass
+    try:
+        return resolve_session_aliases(home=hermes_home(), candidate_ids=ids)
+    except Exception:
+        return ids
+
+
+def _primary_session(ids: list[str]) -> str | None:
+    return ids[0] if ids else None
+
+
 def _sync_registry_sync() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     projs = call_tool_sync("t3_project_list", {}).get("projects") or []
-    threads = call_tool_sync("t3_thread_list", {"allProjects": True, "includeSubagents": True, "limit": 100}).get("threads") or []
-    registry.sync_from_t3(projs, threads)
+    threads = call_tool_sync(
+        "t3_thread_list", {"allProjects": True, "includeSubagents": True, "limit": 100}
+    ).get("threads") or []
+    get_registry().sync_from_t3(projs, threads)
     return projs, threads
 
 
 def _resolve_target_sync(target: str) -> dict[str, Any]:
-    entry = registry.resolve(target)
+    clean = normalize_target(target)
+    if not clean:
+        raise T3LocalError(400, "target is required.", code="target_required")
+    reg = get_registry()
+    entry = reg.resolve(clean)
     if entry is not None:
         return entry
-    _sync_registry_sync()
-    entry = registry.resolve(target)
-    if entry is None:
-        raise T3LocalError(404, f"未找到本地子 Agent: '{target}'")
-    return entry
+    try:
+        _sync_registry_sync()
+    except Exception:
+        pass
+    entry = reg.resolve(clean)
+    if entry is not None:
+        return entry
+    # Optional recovery through T3 thread search when available.
+    try:
+        search = call_tool_sync("t3_thread_search", {"query": clean, "limit": 20})
+        found = search.get("threads") if isinstance(search, dict) else None
+        if isinstance(found, list) and found:
+            threads = call_tool_sync(
+                "t3_thread_list", {"allProjects": True, "includeSubagents": True, "limit": 100}
+            ).get("threads") or []
+            reg.sync_from_t3([], threads)
+            entry = reg.resolve(clean)
+            if entry is not None:
+                return entry
+    except Exception:
+        pass
+    details = reg.resolve_detailed(clean)
+    candidates = details.get("candidates") or []
+    if details.get("reason") == "ambiguous_alias":
+        raise T3LocalError(
+            400,
+            f"Target '{target}' matches multiple sub-agents; use a longer alias or threadId.",
+            extra={"code": "target_ambiguous", "candidates": candidates},
+            code="target_ambiguous",
+        )
+    raise T3LocalError(
+        404,
+        f"Local sub-agent '{target}' not found.",
+        extra={
+            "code": "target_not_found",
+            "requested": target,
+            "candidates": candidates,
+            "availableAliases": [c.get("alias") for c in candidates[:20] if c.get("alias")],
+            "hint": "Use local_t3_list or @t3:<alias> to pick an existing sub-agent.",
+        },
+        code="target_not_found",
+    )
 
 
 def _wait_and_read_sync(thread_id: str, wait: bool, timeout_ms: int) -> dict[str, Any]:
     wait_res: dict[str, Any] = {}
     if wait:
         clamped = max(1000, min(int(timeout_ms), 45000))
-        wait_res = call_tool_sync("t3_thread_wait", {"threadId": thread_id, "timeoutMs": clamped}, timeout=max(60.0, clamped / 1000.0 + 15.0))
-    raw_read = call_tool_sync("t3_thread_read", {"threadId": thread_id, "view": "activity", "limit": 100, "maxCharsPerItem": 20000})
-    parsed = parse_thread_activity(raw_read)
+        wait_res = call_tool_sync(
+            "t3_thread_wait", {"threadId": thread_id, "timeoutMs": clamped},
+            timeout=max(60.0, clamped / 1000.0 + 15.0),
+        )
+    result = read_thread_activity(thread_id, view="activity", limit=100, max_chars_per_item=20000)
+    parsed = result.get("parsed") or parse_thread_activity(result.get("raw") or {})
     if wait_res.get("status") and not parsed.get("status"):
         parsed["status"] = wait_res["status"]
     return parsed
@@ -174,13 +301,14 @@ def _cfg_fields(thread_id: str, cfg: dict[str, Any], providers: list[dict[str, A
         "thinkingDefault": info.get("thinkingDefault"),
         "runtimeMode": info.get("runtimeMode"),
         "interactionMode": info.get("interactionMode"),
+        "elevated": bool(core._is_elevated_mode(info.get("runtimeMode") or "")),
         "meta": meta,
     }
 
 
 def _merge_cfg_into_registry(thread_id: str, fields: dict[str, Any], meta: dict[str, Any]) -> dict[str, Any]:
     ms = fields.get("modelSelection") if isinstance(fields.get("modelSelection"), dict) else {}
-    updated = registry.merge_thread_fields(thread_id, {
+    updated = get_registry().merge_thread_fields(thread_id, {
         "providerInstanceId": fields.get("providerInstanceId") or "",
         "model": fields.get("model") or "",
         "runtimeMode": fields.get("runtimeMode") or "",
@@ -195,46 +323,69 @@ def _merge_cfg_into_registry(thread_id: str, fields: dict[str, Any], meta: dict[
     return meta
 
 
+def _clean_task_title(message: str) -> str:
+    text = " ".join(str(message or "").split())
+    text = __import__("re").sub(r"@t3(?::|-)?[A-Za-z0-9_.-]*", "", text).strip()
+    return (text[:48].strip() or "Local Subagent")
+
+
 def _handle_dispatch(args: dict[str, Any], **_kw) -> str:
     try:
+        _require_profile_enabled()
         message = (args.get("message") or "").strip()
         if not message:
-            return _json_err(T3LocalError(400, "message 不能为空"))
+            return _json_err(T3LocalError(400, "message must not be empty.", code="message_required"))
 
-        alias = (args.get("alias") or "").strip() or None
+        explicit_alias_raw = (args.get("alias") or "").strip()
+        explicit_alias = normalize_target(explicit_alias_raw) if explicit_alias_raw else None
         workspace = (args.get("workspace") or "").strip() or None
         project_id = (args.get("project_id") or "").strip() or None
-        hermes_session_id = (args.get("hermes_session_id") or "").strip() or current_hermes_session_id()
-        title = (args.get("title") or "").strip() or None
+        session_ids = _session_ids_for(args)
+        hermes_session_id = _primary_session(session_ids)
+        title_arg = (args.get("title") or "").strip() or None
+        title = title_arg or _clean_task_title(message)
         agent = _str_arg(args, "agent") or _str_arg(args, "provider") or _str_arg(args, "providerInstanceId") or ""
         model = _str_arg(args, "model") or ""
         thinking_raw = _first_str(args, ("thinking_level", "thinkingLevel", "effort", "reasoning_effort"), default=None)
         thinking_level = thinking_raw if isinstance(thinking_raw, str) and thinking_raw.strip() else None
         runtime_mode = _str_arg(args, "runtime_mode") or _str_arg(args, "runtimeMode") or ""
+        confirm_full_access = bool(args.get("confirm_full_access") or args.get("confirmFullAccess"))
         wait = bool(args.get("wait", True))
         timeout_ms = int(args.get("timeout_ms") or 45000)
+        reg = get_registry()
 
-        # If alias already exists in registry and caller is not explicitly creating a new
-        # titled thread (or explicitly set reuse=True), reuse that active thread directly.
-        if alias and (bool(args.get("reuse")) or not title):
-            existing = registry.resolve(alias)
+        # Reuse an existing thread only for an explicit alias when creating without title or reuse=True.
+        if explicit_alias and (bool(args.get("reuse")) or not title_arg):
+            existing = reg.resolve(explicit_alias)
             if existing is None:
-                _sync_registry_sync()
-                existing = registry.resolve(alias)
-            if existing is not None and not existing.get("archived"):
+                try:
+                    _sync_registry_sync()
+                except Exception:
+                    pass
+                existing = reg.resolve(explicit_alias)
+            if existing is not None:
+                if existing.get("archived"):
+                    raise T3LocalError(
+                        400,
+                        f"Sub-agent '{existing.get('alias')}' is archived. Unarchive it in T3 before reusing.",
+                        extra={"code": "thread_archived", "archived": True, "threadId": existing.get("threadId")},
+                        code="thread_archived",
+                    )
                 tid = existing["threadId"]
                 call_tool_sync("t3_thread_send", {"threadId": tid, "message": message, "mode": "auto"})
-                registry.touch(tid, hermes_session_id=hermes_session_id)
+                reg.touch(tid, hermes_session_ids=session_ids)
                 parsed = _wait_and_read_sync(tid, wait=wait, timeout_ms=timeout_ms)
                 return _json_ok({
                     "reused": True,
                     "alias": existing["alias"],
+                    "aliasSource": existing.get("aliasSource", "manual"),
                     "threadId": tid,
                     "projectId": existing.get("projectId", ""),
                     "projectName": existing.get("projectName", ""),
                     "workspaceRoot": existing.get("workspaceRoot", ""),
                     "providerInstanceId": existing.get("providerInstanceId", ""),
                     "model": existing.get("model", ""),
+                    "runtimeMode": existing.get("runtimeMode", ""),
                     "status": parsed.get("status", "idle"),
                     "reply": parsed.get("latestAssistantText", ""),
                     "steps": _summarize_steps(parsed.get("entries") or [])[-12:],
@@ -253,9 +404,20 @@ def _handle_dispatch(args: dict[str, Any], **_kw) -> str:
             model=model or None,
             thinking_level=thinking_level,
             runtime_mode=runtime_mode or None,
+            allow_elevated=_allow_full_access(args),
+            confirm_full_access=confirm_full_access,
+            default_runtime_mode=_default_safe_runtime_mode(),
         )
         model_sel = selection["modelSelection"]
         chosen_mode = selection["runtimeMode"]
+
+        if explicit_alias:
+            chosen_alias = explicit_alias
+            alias_source = "explicit"
+        else:
+            suggestion = suggest_task_alias_with_source(title=title, message=message, provider_id=agent or None)
+            chosen_alias = suggestion.get("alias") or None
+            alias_source = suggestion.get("source") or "fallback"
 
         proj_name = ""
         ws_info = resolve_session_workspace(workspace=workspace, hermes_session_id=hermes_session_id)
@@ -263,9 +425,7 @@ def _handle_dispatch(args: dict[str, Any], **_kw) -> str:
         if not project_id and ws_root:
             try:
                 proj = find_or_create_project_sync(
-                    ws_root,
-                    create_if_missing=True,
-                    title_hint=ws_info.get("projectName"),
+                    ws_root, create_if_missing=True, title_hint=ws_info.get("projectName")
                 )
             except Exception:
                 proj = None
@@ -275,11 +435,12 @@ def _handle_dispatch(args: dict[str, Any], **_kw) -> str:
                 ws_root = proj.get("workspaceRoot") or ws_root
 
         launch_args: dict[str, Any] = {
-            "title": title or (message[:48].replace("\n", " ").strip() or "Local Subagent"),
+            "title": title,
             "modelSelection": model_sel,
-            "runtimeMode": chosen_mode,
             "message": message,
         }
+        if chosen_mode:
+            launch_args["runtimeMode"] = chosen_mode
         if project_id:
             launch_args["projectId"] = project_id
         else:
@@ -288,22 +449,24 @@ def _handle_dispatch(args: dict[str, Any], **_kw) -> str:
         launched = call_tool_sync("t3_thread_launch", launch_args)
         tid = launched.get("threadId") or (launched.get("thread") or {}).get("threadId") or ""
         if not tid:
-            return _json_err(T3LocalError(502, f"t3_thread_launch 未返回 threadId: {launched}"))
+            return _json_err(T3LocalError(502, f"t3_thread_launch did not return a threadId: {launched}", code="launch_failed"))
 
         launched_thread = launched.get("thread") if isinstance(launched.get("thread"), dict) else {}
         interaction_mode = launched_thread.get("interactionMode") or launched.get("interactionMode") or "default"
-        entry = registry.upsert_thread(
+        entry = reg.upsert_thread(
             tid,
-            alias=alias,
+            alias=chosen_alias,
+            alias_source=alias_source,
             project_id=project_id or launched.get("projectId", ""),
             project_name=proj_name or launched.get("projectTitle", ""),
             workspace_root=ws_root,
             provider_id=model_sel["instanceId"],
             model=model_sel["model"],
-            title=launch_args["title"],
+            title=title,
             message=message,
             hermes_session_id=hermes_session_id,
-            runtime_mode=chosen_mode,
+            hermes_session_ids=session_ids,
+            runtime_mode=chosen_mode or "",
             interaction_mode=interaction_mode,
             model_options=model_sel.get("options") or {},
             thinking_option_id=selection.get("thinkingOptionId") or "",
@@ -315,6 +478,7 @@ def _handle_dispatch(args: dict[str, Any], **_kw) -> str:
         return _json_ok({
             "reused": False,
             "alias": entry["alias"],
+            "aliasSource": entry.get("aliasSource", alias_source),
             "threadId": tid,
             "projectId": entry.get("projectId", ""),
             "projectName": entry.get("projectName", ""),
@@ -325,6 +489,9 @@ def _handle_dispatch(args: dict[str, Any], **_kw) -> str:
             "displayName": selection["displayName"],
             "model": selection["model"],
             "runtimeMode": chosen_mode,
+            "runtimeModeExplicit": bool(selection.get("runtimeModeExplicit")),
+            "elevated": bool(selection.get("elevated")),
+            "requiresElevatedOptIn": bool(selection.get("requiresElevatedOptIn")),
             "thinkingOptionId": selection.get("thinkingOptionId"),
             "thinkingLevel": selection.get("thinkingLevel"),
             "thinkingSupported": bool(selection.get("thinkingSupported")),
@@ -341,20 +508,27 @@ def _handle_dispatch(args: dict[str, Any], **_kw) -> str:
         return _json_err(exc)
 
 
+def _target_from_args(args: dict[str, Any]) -> str:
+    for key in ("target", "alias", "threadId", "thread_id"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
 def _handle_configure(args: dict[str, Any], **_kw) -> str:
     try:
-        target = (args.get("target") or "").strip()
+        _require_profile_enabled()
+        target = _target_from_args(args)
         if not target:
-            return _json_err(T3LocalError(400, "target 不能为空"))
+            return _json_err(T3LocalError(400, "target must not be empty.", code="target_required"))
         entry = _resolve_target_sync(target)
         tid = entry["threadId"]
 
         agent = _str_arg(args, "agent") or _str_arg(args, "provider") or _str_arg(args, "providerInstanceId") or ""
         model = _str_arg(args, "model") or ""
         thinking_raw = _first_str(
-            args,
-            ("thinking_level", "thinkingLevel", "effort", "reasoning_effort"),
-            default=_MISSING,
+            args, ("thinking_level", "thinkingLevel", "effort", "reasoning_effort"), default=_MISSING
         )
         has_thinking = thinking_raw is not _MISSING
         if isinstance(thinking_raw, str):
@@ -405,20 +579,22 @@ def _handle_configure(args: dict[str, Any], **_kw) -> str:
 
 def _handle_send(args: dict[str, Any], **_kw) -> str:
     try:
-        target = (args.get("target") or "").strip()
+        _require_profile_enabled()
+        target = _target_from_args(args)
         message = (args.get("message") or "").strip()
         if not target or not message:
-            return _json_err(T3LocalError(400, "target 和 message 不能为空"))
+            return _json_err(T3LocalError(400, "target and message must not be empty.", code="target_and_message_required"))
 
         entry = _resolve_target_sync(target)
         tid = entry["threadId"]
         mode = (args.get("mode") or "auto").strip()
-        hermes_session_id = (args.get("hermes_session_id") or "").strip() or current_hermes_session_id()
+        session_ids = _session_ids_for(args)
+        hermes_session_id = _primary_session(session_ids)
         wait = bool(args.get("wait", True))
         timeout_ms = int(args.get("timeout_ms") or 45000)
 
         call_tool_sync("t3_thread_send", {"threadId": tid, "message": message, "mode": mode})
-        registry.touch(tid, hermes_session_id=hermes_session_id)
+        get_registry().touch(tid, hermes_session_id, hermes_session_ids=session_ids)
         parsed = _wait_and_read_sync(tid, wait=wait, timeout_ms=timeout_ms)
 
         return _json_ok({
@@ -438,17 +614,26 @@ def _handle_send(args: dict[str, Any], **_kw) -> str:
 
 def _handle_read(args: dict[str, Any], **_kw) -> str:
     try:
-        target = (args.get("target") or "").strip()
+        _require_profile_enabled()
+        target = _target_from_args(args)
         if not target:
-            return _json_err(T3LocalError(400, "target 不能为空"))
-
+            return _json_err(T3LocalError(400, "target must not be empty.", code="target_required"))
         entry = _resolve_target_sync(target)
         tid = entry["threadId"]
-        limit = min(int(args.get("limit") or 100), 100)
-        raw_read = call_tool_sync("t3_thread_read", {"threadId": tid, "view": "activity", "limit": limit, "maxCharsPerItem": 20000})
-        parsed = parse_thread_activity(raw_read)
 
-        pending = parsed.get("pendingRequests") or []
+        result = read_thread_activity(
+            tid,
+            view=str(args.get("view") or "activity"),
+            limit=args.get("limit", 100),
+            before_position=args.get("before_position", args.get("beforePosition")),
+            after_position=args.get("after_position", args.get("afterPosition")),
+            run_limit=args.get("run_limit", args.get("runLimit", 50)),
+            max_chars_per_item=args.get("max_chars_per_item", args.get("maxCharsPerItem", 20000)),
+            item_id=args.get("item_id", args.get("itemId")),
+            text_offset=args.get("text_offset", args.get("textOffset")),
+        )
+        parsed = result.get("parsed") or {}
+        pending = result.get("pendingRequests") or []
         if not pending:
             try:
                 p_res = call_tool_sync("t3_pending_request", {"action": "list", "threadId": tid})
@@ -468,10 +653,16 @@ def _handle_read(args: dict[str, Any], **_kw) -> str:
             "interactionMode": parsed.get("interactionMode") or entry.get("interactionMode", ""),
             "status": parsed.get("status", "idle"),
             "reply": parsed.get("latestAssistantText", ""),
-            "steps": _summarize_steps(parsed.get("entries") or []),
-            "children": parsed.get("children") or [],
-            "parent": parsed.get("parent"),
+            "entries": result.get("entries") or [],
+            "messages": result.get("messages") or [],
+            "steps": _summarize_steps(result.get("entries") or []),
+            "children": result.get("children") or [],
+            "parent": result.get("parent"),
             "pendingRequests": pending,
+            "pagination": result.get("pagination") or {},
+            "limitApplied": result.get("limitApplied"),
+            "maxCharsPerItemApplied": result.get("maxCharsPerItemApplied"),
+            "warnings": result.get("warnings") or [],
             "webUrl": thread_web_url(tid),
             "cardDirective": _card_directive(tid, entry["alias"]),
         })
@@ -481,23 +672,31 @@ def _handle_read(args: dict[str, Any], **_kw) -> str:
 
 def _handle_list(args: dict[str, Any], **_kw) -> str:
     try:
-        _sync_registry_sync()
+        _require_profile_enabled()
+        try:
+            _sync_registry_sync()
+        except Exception:
+            pass
         workspace = (args.get("workspace") or "").strip() or None
-        hermes_session_id = (args.get("hermes_session_id") or "").strip() or current_hermes_session_id()
-        ttl_days = int(args["ttl_days"]) if args.get("ttl_days") is not None else DEFAULT_TTL_DAYS
+        session_ids = _session_ids_for(args)
+        settings = get_registry().get_settings()
+        ttl_days = int(args["ttl_days"]) if args.get("ttl_days") is not None else int(settings.get("ttlDays", DEFAULT_TTL_DAYS))
         include_archived = bool(args.get("include_archived", False))
         only_bound = bool(args.get("only_bound", False))
 
-        res = registry.list_entries(
+        res = get_registry().list_entries(
             workspace=workspace,
-            hermes_session_id=hermes_session_id,
+            hermes_session_ids=session_ids,
             ttl_days=ttl_days,
             include_archived=include_archived,
             only_bound=only_bound,
+            cwd=args.get("cwd") or None,
+            project_id=args.get("project_id") or args.get("projectId") or None,
         )
         return _json_ok({
             "threads": res["items"],
             "total": len(res["items"]),
+            "counts": res["counts"],
             "expiredCount": res["expiredCount"],
             "boundCount": res["boundCount"],
             "ttlDays": res["ttlDays"],
@@ -508,7 +707,12 @@ def _handle_list(args: dict[str, Any], **_kw) -> str:
 
 def _handle_cleanup(args: dict[str, Any], **_kw) -> str:
     try:
-        _sync_registry_sync()
+        _require_profile_enabled()
+        try:
+            _sync_registry_sync()
+        except Exception:
+            pass
+        reg = get_registry()
         older_than_days = int(args.get("older_than_days") if args.get("older_than_days") is not None else DEFAULT_TTL_DAYS)
         dry_run = bool(args.get("dry_run", False))
         targets = args.get("targets") or []
@@ -516,11 +720,11 @@ def _handle_cleanup(args: dict[str, Any], **_kw) -> str:
         to_archive: list[dict[str, Any]] = []
         if targets:
             for t in targets:
-                entry = registry.resolve(str(t))
+                entry = reg.resolve(str(t))
                 if entry and not entry.get("archived"):
                     to_archive.append(entry)
         else:
-            listed = registry.list_entries(ttl_days=older_than_days, include_archived=False)
+            listed = reg.list_entries(ttl_days=older_than_days, include_archived=False)
             to_archive = [item for item in listed["items"] if item.get("expired")]
 
         archived_ids: list[str] = []
@@ -534,7 +738,7 @@ def _handle_cleanup(args: dict[str, Any], **_kw) -> str:
                 except Exception as exc:
                     errors.append({"threadId": tid, "error": str(exc)})
             if archived_ids:
-                registry.mark_archived(archived_ids, archived=True)
+                reg.mark_archived(archived_ids, archived=True)
 
         return _json_ok({
             "dryRun": dry_run,
@@ -550,12 +754,28 @@ def _handle_cleanup(args: dict[str, Any], **_kw) -> str:
 
 def _handle_providers(args: dict[str, Any], **_kw) -> str:
     try:
+        _require_profile_enabled()
         rescan = bool(args.get("rescan", False))
-        scan = _safe_discover(force=rescan)
-        if scan.get("settingsUpdated"):
-            time.sleep(1.0)
-        caps = call_tool_sync("orchestrator_capabilities", {})
-        providers = format_providers(caps, detected_clis=scan.get("detected"))
+        refresh_models = bool(args.get("refresh_models", args.get("refreshModels", False))) or rescan
+        if refresh_models:
+            refreshed = refresh_t3_provider_catalog(refresh_models=True)
+            scan = refreshed.get("scan") or {}
+            providers = refreshed.get("providers") or []
+            signature = refreshed.get("modelSignature")
+            refreshed_at = refreshed.get("refreshedAt")
+            rpc_refresh = refreshed.get("rpcRefresh")
+            caps_refresh = refreshed.get("refreshCapabilities")
+        else:
+            scan = _safe_discover(force=rescan)
+            caps = call_tool_sync("orchestrator_capabilities", {})
+            providers = format_providers(caps, detected_clis=scan.get("detected"))
+            signature = provider_catalog_signature(providers)
+            refreshed_at = None
+            rpc_refresh = None
+            caps_refresh = {
+                "rpcRefreshSupported": core._rpc_refresh_endpoint() not in (None, "__invalid__"),
+                "restartAvailable": bool(core.find_t3_cli()),
+            }
         ready = [p for p in providers if p.get("ready")]
         ready_agents = [agent_summary(p) for p in ready]
         installed_agents = [
@@ -566,7 +786,11 @@ def _handle_providers(args: dict[str, Any], **_kw) -> str:
         default_selection = None
         if ready:
             try:
-                default_selection = resolve_dispatch_selection(providers)
+                default_selection = resolve_dispatch_selection(
+                    providers,
+                    allow_elevated=False,
+                    default_runtime_mode=_default_safe_runtime_mode(),
+                )
             except T3LocalError:
                 default_selection = None
 
@@ -582,10 +806,18 @@ def _handle_providers(args: dict[str, Any], **_kw) -> str:
             "readyAgents": ready_agents,
             "installedAgents": installed_agents,
             "installedDrivers": scan.get("installedDrivers") or [],
-            "newlyEnabled": scan.get("newlyEnabled") or [],
-            "settingsUpdated": bool(scan.get("settingsUpdated")),
-            "settingsUrl": WEB_BASE_URL + "/settings/providers",
+            "newlyEnabled": [],
+            "pendingEnable": scan.get("pendingEnable") or [],
+            "pendingEnableDetails": scan.get("pendingEnableDetails") or [],
+            "wouldUpdateSettings": bool(scan.get("wouldUpdateSettings")),
+            "settingsUpdated": False,
+            "settingsPath": scan.get("settingsPath") or "",
+            "settingsUrl": core.web_base_url() + "/settings/providers",
             "defaultSelection": default_selection,
+            "modelSignature": signature,
+            "refreshedAt": refreshed_at,
+            "rpcRefresh": rpc_refresh,
+            "refreshCapabilities": caps_refresh,
             "agentFilter": agent_filter or None,
         })
     except Exception as exc:
@@ -597,57 +829,51 @@ def _handle_providers(args: dict[str, Any], **_kw) -> str:
 # ---------------------------------------------------------------------------
 
 def _slash_overview(session_id: str | None = None) -> str:
-    lines: list[str] = ["本地 T3 Code 子 Agent"]
+    if not is_profile_enabled():
+        return "T3Agents is disabled for this agent profile. Enable it in T3Agents settings."
+    lines: list[str] = ["Local T3 Code sub-agents"]
     try:
         providers = _live_providers_sync(timeout=10.0)
         ready = [p for p in providers if p.get("ready")]
         pending_auth = [p for p in providers if p.get("statusCode") == "needs_auth"]
         if ready:
-            lines.append("当前设备已就绪 Agent:")
+            lines.append("Ready agents on this device:")
             for p in ready:
                 short = p.get("shortName") or provider_short_name(p)
                 token = p.get("dispatchToken") or f"t3-{short}"
                 dm = p.get("defaultModel") or ""
-                think_bits = ""
-                if p.get("supportsThinking"):
-                    model_items = [m for m in (p.get("models") or []) if m.get("id") == dm]
-                    if model_items:
-                        vals = model_items[0].get("thinkingValues") or []
-                        dflt = model_items[0].get("thinkingDefault")
-                        think_bits = f" · 思考等级: {dflt or '未指定'}" + (f" ({'/'.join(vals)})" if vals else "")
-                lines.append(f"- {p.get('displayName')} (`{p.get('providerInstanceId')}`) → @{token} / /{token} · 默认模型: {dm}{think_bits}")
+                lines.append(f"- {p.get('displayName')} (`{p.get('providerInstanceId')}`) -> @{token} / /{token} · default model: {dm}")
         elif not pending_auth:
-            lines.append(f"当前设备没有已就绪的本地 Agent（请在 {WEB_BASE_URL}/settings/providers 启用）")
+            lines.append(f"No ready local agents. Open {core.web_base_url()}/settings/providers to enable one.")
         for p in pending_auth:
             short = p.get("shortName") or provider_short_name(p)
             token = p.get("dispatchToken") or f"t3-{short}"
-            lines.append(
-                f"- 待在 T3 登录：{p.get('displayName') or short} (@{token} / /{token})"
-                f" — 请打开 {WEB_BASE_URL}/settings/providers 登录后使用"
-            )
+            lines.append(f"- Sign-in required: {p.get('displayName') or short} (@{token} / /{token})")
     except Exception as exc:
-        lines.append(f"(无法读取本地 T3 Provider: {exc})")
+        lines.append(f"(Unable to read local T3 providers: {exc})")
 
     try:
-        _sync_registry_sync()
-        listed = registry.list_entries(hermes_session_id=session_id, include_archived=False)
-        items = listed["items"]
+        try:
+            _sync_registry_sync()
+        except Exception:
+            pass
+        listing = get_registry().list_entries(hermes_session_id=session_id, include_archived=False)
+        items = listing["items"]
         lines.append("")
         if items:
-            lines.append("活跃子 Agent:")
+            lines.append("Active sub-agents:")
             for e in items[:30]:
                 lines.append(
-                    f"- @t3:{e.get('alias')} · threadId={e.get('threadId')} · 状态={e.get('status', '')}"
-                    f" · 模型={e.get('model', '')} · 项目={e.get('projectName', '')}"
+                    f"- @t3:{e.get('alias')} · threadId={e.get('threadId')} · status={e.get('status', '')}"
+                    f" · model={e.get('model', '')} · project={e.get('projectName', '')}"
                 )
         else:
-            lines.append("活跃子 Agent: 无")
+            lines.append("Active sub-agents: none")
     except Exception as exc:
-        lines.append(f"(无法读取本地子 Agent 列表: {exc})")
+        lines.append(f"(Unable to read local sub-agents: {exc})")
 
     lines.append("")
-    lines.append("用法: /t3 <缩写|别名|任务> [任务]  ·  例: /t3 agy 检查测试 或 /t3 :pi-1 继续  ·  /t3 list")
-    lines.append("提示: 派发命令会先交由当前会话主 Agent 解析模型/思考等级并编写任务提示词，再调用 T3 Code 派发。")
+    lines.append("Usage: /t3 <abbr|alias|task> [task] · /t3 :<alias> <task> · /t3 list")
     return "\n".join(lines)
 
 
@@ -658,8 +884,11 @@ def _slash_handoff_to_main_agent(
     session_id: str | None,
     session_key: str | None = None,
 ) -> str:
-    """Route a slash dispatch/send request through the current session's main Agent instead of raw pass-through."""
-    eff_sid = (session_id or "").strip() or current_hermes_session_id()
+    """Route a slash request through the main Agent with fully visible instructions."""
+    if not is_profile_enabled():
+        return "T3Agents is disabled for this agent profile. Enable it in T3Agents settings."
+    ids = _session_ids_for({"hermes_session_id": session_id} if session_id else None)
+    eff_sid = (session_id or "").strip() or (_primary_session(ids) if ids else None) or current_hermes_session_id()
     eff_skey = (session_key or "").strip() or None
     ws_info = resolve_session_workspace(hermes_session_id=eff_sid, session_key=eff_skey)
     note = build_orchestration_note(
@@ -679,53 +908,55 @@ def _slash_handoff_to_main_agent(
             if not ok:
                 ok = bool(ctx.inject_message(payload, role="user"))
             if ok:
-                return "已转交当前会话主 Agent：将先根据你的需求编写任务提示词并解析模型/思考等级，再派发子 Agent。"
+                return payload
         except Exception:
             pass
-
-    return "\n".join([
-        "为避免将原始提示词直接透传给 T3 Code，请直接发送以下消息，由当前会话主 Agent 先编写任务提示词并解析模型/思考等级后再派发：",
-        display,
-        "（提示：在 Hermes Desktop 中输入 /t3 或 /t3-<abbr> 会自动交由主 Agent 编排；若在 CLI/消息端使用，可在 config.yaml 启用 plugins.entries.t3agents.allow_gateway_injection: true。）",
-    ])
+    return payload
 
 
 def _slash_send_entry(entry: dict[str, Any], message: str, session_id: str | None) -> str:
     tid = entry["threadId"]
     call_tool_sync("t3_thread_send", {"threadId": tid, "message": message, "mode": "auto"})
-    registry.touch(tid, hermes_session_id=session_id)
+    get_registry().touch(tid, hermes_session_id=session_id)
     alias = entry["alias"]
     return "\n".join([
-        f"已发送给 @t3:{alias}（threadId={tid}）",
-        f"查看进展: local_t3_read(target=\"@t3:{alias}\") 或等待卡片更新",
+        f"Sent to @t3:{alias} (threadId={tid})",
+        f"Check progress: local_t3_read(target=\"@t3:{alias}\")",
         _card_directive(tid, alias),
     ])
 
 
 def _slash_dispatch_with_selection(selection: dict[str, Any], message: str, session_id: str | None) -> str:
     model_sel = selection["modelSelection"]
-    title = message[:48].replace("\n", " ").strip() or "Local Subagent"
+    title = _clean_task_title(message)
+    suggestion = suggest_task_alias_with_source(title=title, message=message)
+    chosen_alias = suggestion.get("alias") or None
+    alias_source = suggestion.get("source") or "fallback"
     launch_args: dict[str, Any] = {
         "title": title,
         "modelSelection": model_sel,
-        "runtimeMode": selection["runtimeMode"],
         "message": message,
         "scratch": True,
     }
+    if selection.get("runtimeMode"):
+        launch_args["runtimeMode"] = selection["runtimeMode"]
     launched = call_tool_sync("t3_thread_launch", launch_args, timeout=30.0)
     tid = launched.get("threadId") or (launched.get("thread") or {}).get("threadId") or ""
     if not tid:
-        raise T3LocalError(502, f"t3_thread_launch 未返回 threadId: {launched}")
+        raise T3LocalError(502, f"t3_thread_launch did not return a threadId: {launched}", code="launch_failed")
     lthread = launched.get("thread") if isinstance(launched.get("thread"), dict) else {}
-    entry = registry.upsert_thread(
+    entry = get_registry().upsert_thread(
         tid,
+        alias=chosen_alias,
+        alias_source=alias_source,
         project_id=launched.get("projectId", ""),
         project_name=launched.get("projectTitle", ""),
         provider_id=model_sel["instanceId"],
         model=model_sel["model"],
         title=title,
+        message=message,
         hermes_session_id=session_id,
-        runtime_mode=selection["runtimeMode"],
+        runtime_mode=selection.get("runtimeMode") or "",
         interaction_mode=lthread.get("interactionMode") or launched.get("interactionMode") or "default",
         model_options=model_sel.get("options") or {},
         thinking_option_id=selection.get("thinkingOptionId") or "",
@@ -734,31 +965,33 @@ def _slash_dispatch_with_selection(selection: dict[str, Any], message: str, sess
     )
     alias = entry["alias"]
     lines = [
-        f"已派发给 {selection.get('displayName')} → @t3:{alias}（threadId={tid}）",
-        f"模型: {selection.get('model')} · 思考等级: {selection.get('thinkingLevel') or '默认'} · 运行模式: {selection.get('runtimeMode')}",
+        f"Dispatched to {selection.get('displayName')} -> @t3:{alias} (threadId={tid})",
+        f"Model: {selection.get('model')} · thinking: {selection.get('thinkingLevel') or 'default'} · runtime mode: {selection.get('runtimeMode') or 'default'}",
     ]
     notices = selection.get("fallbackNotices") or []
     if notices:
-        lines.append("回退提示:")
+        lines.append("Fallback notices:")
         for n in notices:
             lines.append(f"- {n.get('message')}")
-    lines.append(f"查看进展: local_t3_read(target=\"@t3:{alias}\")")
+    lines.append(f"Check progress: local_t3_read(target=\"@t3:{alias}\")")
     lines.append(_card_directive(tid, alias))
     return "\n".join(lines)
 
 
 def _slash_help_hint(token: str, providers: list[dict[str, Any]] | None = None) -> str:
     ready = [p for p in (providers or []) if p.get("ready")]
-    lines = [f"未找到匹配的 Agent、缩写或别名: '{token}'"]
+    lines = [f"No matching agent, abbreviation, or alias: '{token}'"]
     if ready:
-        lines.append("当前已就绪 Agent: " + ", ".join(
+        lines.append("Ready agents: " + ", ".join(
             f"{p.get('shortName')} (@{p.get('dispatchToken')})" for p in ready
         ))
-    lines.append("用法: /t3 <缩写|别名> <任务> · /t3 list 查看已就绪 Agent 与活跃子 Agent · /t3 :<alias> <任务> 复用已有子 Agent")
+    lines.append("Usage: /t3 <abbr|alias> <task> · /t3 list · /t3 :<alias> <task>")
     return "\n".join(lines)
 
 
 def _handle_slash_t3(raw_args: str, **kwargs) -> str:
+    if not is_profile_enabled():
+        return "T3Agents is disabled for this agent profile. Enable it in T3Agents settings."
     session_id = kwargs.get("session_id") or kwargs.get("sessionId")
     session_key = kwargs.get("session_key") or kwargs.get("sessionKey")
     text = (raw_args or "").strip()
@@ -771,29 +1004,18 @@ def _handle_slash_t3(raw_args: str, **kwargs) -> str:
 
     explicit_thread = first.startswith(":") or first.lower().startswith("@t3:")
 
-    token = first
-    changed = True
-    while changed and token:
-        changed = False
-        for pfx in ("@t3:", "@t3-", "t3:", "t3-", "@", ":", "-"):
-            if token.lower().startswith(pfx):
-                token = token[len(pfx):]
-                changed = True
-                break
-    token = token.strip()
-
-    if not explicit_thread and token.lower() in {"list", "ls", "agents", "help", "?", "-h", "--help", "帮助"}:
+    token = normalize_target(first)
+    if not explicit_thread and not first.startswith(":") and token.lower() in {"list", "ls", "agents", "help", "?", "-h", "--help"}:
         return _slash_overview(session_id)
-
     if not token:
         return _slash_overview(session_id)
 
     try:
-        # 1) Thread alias addressing: explicit ':' / '@t3:' or existing alias in local registry
-        entry = registry.resolve(token)
+        reg = get_registry()
+        entry = reg.resolve(token)
         if entry is not None:
             if not remainder:
-                return f"请提供要发送给 @t3:{entry['alias']} 的内容，例如：/t3 :{entry['alias']} 继续"
+                return f"Please provide a message to send to @t3:{entry['alias']}, e.g. /t3 :{entry['alias']} continue"
             return _slash_handoff_to_main_agent(
                 "send", f"@t3:{entry['alias']} {remainder}", f"@t3:{entry['alias']}", session_id, session_key
             )
@@ -802,16 +1024,17 @@ def _handle_slash_t3(raw_args: str, **kwargs) -> str:
                 _sync_registry_sync()
             except Exception:
                 pass
-            entry = registry.resolve(token)
+            entry = reg.resolve(token)
             if entry is None:
-                return f"未找到本地子 Agent 别名 '{token}'。使用 /t3 list 查看活跃子 Agent。"
+                details = reg.resolve_detailed(token)
+                hints = ", ".join(str(c.get("alias")) for c in (details.get("candidates") or [])[:10])
+                return f"No local sub-agent alias '{token}'. Known aliases: {hints or 'none'}"
             if not remainder:
-                return f"请提供要发送给 @t3:{entry['alias']} 的内容，例如：/t3 :{entry['alias']} 继续"
+                return f"Please provide a message to send to @t3:{entry['alias']}, e.g. /t3 :{entry['alias']} continue"
             return _slash_handoff_to_main_agent(
                 "send", f"@t3:{entry['alias']} {remainder}", f"@t3:{entry['alias']}", session_id, session_key
             )
 
-        # 2) Agent shorthand → hand off to main Agent for prompt crafting & model/thinking resolution
         try:
             providers = _live_providers_sync()
         except Exception:
@@ -821,58 +1044,49 @@ def _handle_slash_t3(raw_args: str, **kwargs) -> str:
             try:
                 matched_provider = resolve_agent_provider(providers, token)
             except Exception as agent_exc:
-                if not (isinstance(agent_exc, T3LocalError) or (type(agent_exc).__name__ == "T3LocalError" and hasattr(agent_exc, "detail"))):
-                    raise
-                # Last chance: maybe the alias was created in T3 after our last registry load.
-                try:
-                    _sync_registry_sync()
-                except Exception:
-                    pass
-                entry = registry.resolve(token)
-                if entry is not None:
-                    if not remainder:
-                        return f"请提供要发送给 @t3:{entry['alias']} 的内容，例如：/t3 :{entry['alias']} 继续"
-                    return _slash_handoff_to_main_agent(
-                        "send", f"@t3:{entry['alias']} {remainder}", f"@t3:{entry['alias']}", session_id, session_key
-                    )
-                # If the user specifically named a known-but-not-ready agent (e.g. needs_auth / not_installed), surface that error.
                 extra = getattr(agent_exc, "extra", None)
                 extra = extra if isinstance(extra, dict) else {}
                 if extra.get("statusCode") in ("needs_auth", "disabled_installed", "not_installed", "unavailable"):
-                    return f"{agent_exc.detail}\n\n{_slash_help_hint(token, providers)}"
+                    return f"{getattr(agent_exc, 'detail', str(agent_exc))}\n\n{_slash_help_hint(token, providers)}"
                 matched_provider = None
 
         if matched_provider is not None:
             short = matched_provider.get("shortName") or provider_short_name(matched_provider)
             display_name = matched_provider.get("displayName") or short
             if not remainder:
-                return f"请提供要交给 {display_name} (@t3-{short}) 的任务，例如：/t3 {short} 你的任务"
+                return f"Please provide a task for {display_name} (@t3-{short}), e.g. /t3 {short} your task"
             return _slash_handoff_to_main_agent("dispatch", f"@t3-{short} {remainder}", short, session_id, session_key)
 
-        # 3) Plain natural-language `/t3 <task>` → let the main Agent pick agent/model/prompt
         return _slash_handoff_to_main_agent("dispatch", f"@t3 {text}", None, session_id, session_key)
     except T3LocalError as exc:
         return exc.detail
     except Exception as exc:
-        return f"/t3 执行失败: {exc}"
+        return f"/t3 failed: {exc}"
 
 
 def _make_agent_command_handler(short: str):
     def _handler(raw_args: str, **kwargs) -> str:
+        if not is_profile_enabled():
+            return "T3Agents is disabled for this agent profile. Enable it in T3Agents settings."
         session_id = kwargs.get("session_id") or kwargs.get("sessionId")
         session_key = kwargs.get("session_key") or kwargs.get("sessionKey")
         message = (raw_args or "").strip()
         try:
             providers = _live_providers_sync()
-            selection = resolve_dispatch_selection(providers, agent=short)
+            selection = resolve_dispatch_selection(
+                providers,
+                agent=short,
+                allow_elevated=False,
+                default_runtime_mode=_default_safe_runtime_mode(),
+            )
             if not message:
-                return f"请提供要交给 {selection.get('displayName')} (@t3-{selection.get('shortName')}) 的任务。"
+                return f"Please provide a task for {selection.get('displayName')} (@t3-{selection.get('shortName')})."
             eff_short = selection.get("shortName") or short
             return _slash_handoff_to_main_agent("dispatch", f"@t3-{eff_short} {message}", eff_short, session_id, session_key)
         except T3LocalError as exc:
             return exc.detail
         except Exception as exc:
-            return f"/t3-{short} 执行失败: {exc}"
+            return f"/t3-{short} failed: {exc}"
 
     return _handler
 
@@ -880,92 +1094,105 @@ def _make_agent_command_handler(short: str):
 _TOOLS: dict[str, tuple[Any, str, dict[str, Any], list[str]]] = {
     "local_t3_dispatch": (
         _handle_dispatch,
-        "派发新的本地 T3 Code 子 Agent（支持 agent 缩写如 pi/cc/codex/agy、模型与思考等级；默认优先 Pi + deepseek-v4.1-flash，full-access），或复用已有 alias 继续对话。调用前主 Agent 应先编写清晰自包含的任务提示词 `message`（剔除“帮我唤起子agent/用某模型”等元指令，除非用户明确要求嵌套否则附加“不要再创建子 Agent”的约束），切勿把用户原始调度口语直接透传。未传 `workspace` 时自动绑定当前会话所属项目路径或 Hermes 默认工作区。",
+        "Dispatch a new local T3 Code sub-agent (agent token such as pi/cc/codex/agy, model, thinking level) or reuse an existing alias. Defaults to Pi when ready, a safe approval-required runtime mode, and a short task alias derived from title/message; full-access requires explicit user opt-in and confirm_full_access=true. Omitted workspace binds to the current session's Hermes project/workspace automatically.",
         {
-            "message": {"type": "string", "description": "主 Agent 编写好的清晰、自包含子 Agent 任务提示词（不含调度元指令）。"},
-            "alias": {"type": "string", "description": "可选简短任务别名（2–3 个英文小写短词 kebab-case，如 comm-test、fix-login，≤16 字符，不含 t3: 前缀或引擎/模型名）；留空则按任务自动生成。复用已有线程请优先调用 local_t3_send（仅在未传 title 或显式 reuse=true 时复用同名活跃线程）。"},
-            "reuse": {"type": "boolean", "description": "可选：为 true 且命中已有同名活跃 alias 时直接复用该线程；默认 false（传了 title 时将新建线程并自动追加数字后缀避免冲突）。"},
-            "agent": {"type": "string", "description": "可选指定 Agent（缩写/别名/driverKind/providerInstanceId，如 pi、cc、codex、agy；也可用 provider 兼容字段）。"},
-            "provider": {"type": "string", "description": "兼容字段：可选指定 Provider（如 pi）。"},
-            "model": {"type": "string", "description": "可选指定模型 ID 或唯一简称（如 gemini-4-hydrogen、hydrogen、magpie/group/deepseek-v4.1-flash）。"},
-            "thinking_level": {"type": "string", "description": "可选思考等级（如 off/low/medium/high/xhigh/max，自动匹配 thinking/effort/thought_level；也可用 thinkingLevel/effort/reasoning_effort）。"},
-            "thinkingLevel": {"type": "string", "description": "thinking_level 的驼峰兼容字段。"},
-            "effort": {"type": "string", "description": "thinking_level 的兼容别名。"},
-            "reasoning_effort": {"type": "string", "description": "thinking_level 的兼容别名。"},
-            "workspace": {"type": "string", "description": "可选项目工作区路径；省略时自动绑定当前会话所属 Hermes 项目路径，无项目则绑定 Hermes 智能体工作区。"},
-            "project_id": {"type": "string", "description": "可选本地 T3 projectId。"},
-            "hermes_session_id": {"type": "string", "description": "可选当前 Hermes 主会话 ID，用于绑定。"},
-            "title": {"type": "string", "description": "可选新线程标题。"},
-            "runtime_mode": {"type": "string", "description": "可选运行模式，默认 full-access。"},
-            "wait": {"type": "boolean", "description": "是否等待本轮完成并读取结果，默认 true。"},
-            "timeout_ms": {"type": "integer", "description": "等待超时毫秒数（最大 45000），默认 45000。"},
+            "message": {"type": "string", "description": "Self-contained task prompt for the sub-agent (no scheduling meta-instructions)."},
+            "alias": {"type": "string", "description": "Optional short task alias (2-3 lowercase kebab-case words, <=16 chars, no engine/model noise). Leave empty to let the backend derive one; explicit @t3:<alias> reuses only when reuse=true or title is omitted."},
+            "reuse": {"type": "boolean", "description": "When true and the explicit alias matches an active thread, reuse it."},
+            "agent": {"type": "string", "description": "Optional agent token (e.g. pi, cc, codex, agy)."},
+            "provider": {"type": "string", "description": "Compatibility field for agent."},
+            "model": {"type": "string", "description": "Optional model ID or unique short name."},
+            "thinking_level": {"type": "string", "description": "Optional thinking level (off/low/medium/high/xhigh/max)."},
+            "thinkingLevel": {"type": "string", "description": "CamelCase alias of thinking_level."},
+            "effort": {"type": "string", "description": "Alias of thinking_level."},
+            "reasoning_effort": {"type": "string", "description": "Alias of thinking_level."},
+            "workspace": {"type": "string", "description": "Optional workspace path; defaults to the current session project/workspace."},
+            "project_id": {"type": "string", "description": "Optional local T3 projectId."},
+            "hermes_session_id": {"type": "string", "description": "Optional Hermes session ID (aliases are merged automatically)."},
+            "hermes_session_ids": {"type": "array", "items": {"type": "string"}, "description": "Optional list of Hermes session alias IDs."},
+            "title": {"type": "string", "description": "Optional thread title (cleaned if omitted)."},
+            "runtime_mode": {"type": "string", "description": "Optional runtime mode; defaults to approval-required. full-access requires profile allow_full_access plus confirm_full_access=true."},
+            "confirm_full_access": {"type": "boolean", "description": "Explicit user confirmation required before selecting an elevated runtime mode such as full-access."},
+            "wait": {"type": "boolean", "description": "Wait for this turn and read the reply/status, default true."},
+            "timeout_ms": {"type": "integer", "description": "Wait timeout in milliseconds (max 45000), default 45000."},
         },
         ["message"],
     ),
     "local_t3_configure": (
         _handle_configure,
-        "查看或调整已有本地 T3 子 Agent（@t3:<alias> / alias / threadId）的模型、思考等级与模型 options；不传修改字段时只读返回当前配置，显式传入不支持的思考等级会返回 400 并列出可选值。",
+        "Inspect or update an existing local T3 sub-agent (@t3:<alias>, alias, or threadId): model, thinking level, agent, and merged model options. Omitting changes is read-only; unsupported explicit values return 400 with supported values.",
         {
-            "target": {"type": "string", "description": "子 Agent 标识：@t3:<alias>、alias 或 threadId。"},
-            "agent": {"type": "string", "description": "可选切换 Agent（缩写/别名/driverKind，如 pi、cc）；也可用 provider/providerInstanceId。"},
-            "provider": {"type": "string", "description": "兼容字段：可选切换 Provider。"},
-            "model": {"type": "string", "description": "可选切换模型 ID。"},
-            "thinking_level": {"type": "string", "description": "可选思考等级；传空字符串或 null 表示清除思考等级设置、恢复模型默认。"},
-            "thinkingLevel": {"type": "string", "description": "thinking_level 的驼峰兼容字段。"},
-            "options": {"type": "object", "description": "可选额外 modelSelection.options 键值（与现有 options 合并，保留其他键）。"},
+            "target": {"type": "string", "description": "Sub-agent reference: @t3:<alias>, alias, or threadId."},
+            "agent": {"type": "string", "description": "Optional switch agent (pi/cc/codex/agy...)."},
+            "provider": {"type": "string", "description": "Compatibility field for agent."},
+            "model": {"type": "string", "description": "Optional target model ID."},
+            "thinking_level": {"type": "string", "description": "Optional thinking level; empty string or null clears thinking."},
+            "thinkingLevel": {"type": "string", "description": "CamelCase alias of thinking_level."},
+            "options": {"type": "object", "description": "Optional extra modelSelection.options merged with current options."},
         },
         ["target"],
     ),
     "local_t3_send": (
         _handle_send,
-        "向已有本地 T3 子 Agent（支持 @t3:<alias>、alias 或 threadId）发送续聊消息并自动绑定当前会话。",
+        "Send a follow-up message to an existing local T3 sub-agent (@t3:<alias>, alias, or threadId) and bind the current Hermes session automatically.",
         {
-            "target": {"type": "string", "description": "子 Agent 标识：@t3:<alias>、alias 或 threadId。"},
-            "message": {"type": "string", "description": "发送给子 Agent 的续聊内容。"},
-            "mode": {"type": "string", "enum": ["auto", "queue", "steer", "restart"], "description": "发送模式，默认 auto。"},
-            "hermes_session_id": {"type": "string", "description": "可选当前 Hermes 主会话 ID。"},
-            "wait": {"type": "boolean", "description": "是否等待执行完成，默认 true。"},
-            "timeout_ms": {"type": "integer", "description": "等待超时毫秒数（最大 45000），默认 45000。"},
+            "target": {"type": "string", "description": "Sub-agent reference: @t3:<alias>, alias, or threadId."},
+            "message": {"type": "string", "description": "Follow-up message to send."},
+            "mode": {"type": "string", "enum": ["auto", "queue", "steer", "restart"], "description": "Send mode, default auto."},
+            "hermes_session_id": {"type": "string", "description": "Optional Hermes session ID."},
+            "wait": {"type": "boolean", "description": "Wait for completion, default true."},
+            "timeout_ms": {"type": "integer", "description": "Wait timeout in milliseconds (max 45000), default 45000."},
         },
         ["target", "message"],
     ),
     "local_t3_read": (
         _handle_read,
-        "读取本地 T3 子 Agent（@t3:<alias> / alias / threadId）的最新干净回复、状态、折叠步骤摘要、子线程与待处理请求。",
+        "Read a local T3 sub-agent (@t3:<alias>, alias, or threadId): full reply text, structured entries, collapsed step summaries, children, pending requests, and pagination metadata. T3 limit max is 100; use before_position/after_position for pages and item_id/text_offset for chunk reads of very long items (maxCharsPerItem max 20000, automatically chunked).",
         {
-            "target": {"type": "string", "description": "子 Agent 标识：@t3:<alias>、alias 或 threadId。"},
-            "limit": {"type": "integer", "description": "读取的 activity 条目数上限，默认 100。"},
+            "target": {"type": "string", "description": "Sub-agent reference: @t3:<alias>, alias, or threadId."},
+            "limit": {"type": "integer", "description": "Activity items per page (1-100), default 100."},
+            "view": {"type": "string", "description": "T3 read view, default activity."},
+            "before_position": {"type": "integer", "description": "Read older page before this position."},
+            "after_position": {"type": "integer", "description": "Read newer page after this position (-1 allowed)."},
+            "run_limit": {"type": "integer", "description": "Run limit (1-50), default 50."},
+            "max_chars_per_item": {"type": "integer", "description": "Per-item char cap (1-20000), default 20000."},
+            "item_id": {"type": "string", "description": "Single item ID for chunked reading."},
+            "text_offset": {"type": "integer", "description": "Character offset for chunked reading."},
         },
         ["target"],
     ),
     "local_t3_list": (
         _handle_list,
-        "列出当前项目或全局的本地 T3 子 Agent，含别名、绑定状态与 TTL 过期状态。",
+        "List local T3 sub-agents with alias, bound-to-session state, unified category (current/project/other/expired/archived), and counts.",
         {
-            "workspace": {"type": "string", "description": "可选项目路径过滤。"},
-            "hermes_session_id": {"type": "string", "description": "可选当前 Hermes 会话 ID，用于标记 boundToSession。"},
-            "ttl_days": {"type": "integer", "description": "过期判定天数，默认 7（传 0 表示不过期）。"},
-            "include_archived": {"type": "boolean", "description": "是否包含已归档线程，默认 false。"},
-            "only_bound": {"type": "boolean", "description": "是否只列出绑定到当前会话的线程，默认 false。"},
+            "workspace": {"type": "string", "description": "Optional workspace path filter."},
+            "hermes_session_id": {"type": "string", "description": "Optional current Hermes session ID for bound category."},
+            "hermes_session_ids": {"type": "array", "items": {"type": "string"}, "description": "Optional list of Hermes session alias IDs."},
+            "ttl_days": {"type": "integer", "description": "Expiry window in days, default profile setting (7; 0 disables expiry)."},
+            "include_archived": {"type": "boolean", "description": "Include archived threads, default false."},
+            "only_bound": {"type": "boolean", "description": "Only list threads bound to current session, default false."},
+            "cwd": {"type": "string", "description": "Optional current working directory for same-project classification."},
+            "project_id": {"type": "string", "description": "Optional current Hermes project ID."},
         },
         [],
     ),
     "local_t3_cleanup": (
         _handle_cleanup,
-        "归档超过指定天数未活跃的本地 T3 子 Agent，或归档指定目标列表。",
+        "Archive local T3 sub-agents idle beyond the given days, or archive explicit targets.",
         {
-            "older_than_days": {"type": "integer", "description": "未活跃超过多少天视为过期，默认 7。"},
-            "dry_run": {"type": "boolean", "description": "仅预览候选列表而不实际归档，默认 false。"},
-            "targets": {"type": "array", "items": {"type": "string"}, "description": "可选显式指定要归档的 @t3:<alias> / alias / threadId 列表。"},
+            "older_than_days": {"type": "integer", "description": "Idle days threshold, default 7."},
+            "dry_run": {"type": "boolean", "description": "Preview candidates without archiving, default false."},
+            "targets": {"type": "array", "items": {"type": "string"}, "description": "Optional explicit targets (@t3:<alias>/alias/threadId)."},
         },
         [],
     ),
     "local_t3_providers": (
         _handle_providers,
-        "查看本地 T3 Code 可用的 Provider、Agent 缩写、默认选择与模型/思考等级列表；返回 installed/statusCode/statusLabel/setupHint 与 installedAgents，支持可选 agent 过滤与 rescan 重新扫描本机 CLI 并自动启用。",
+        "List local T3 Providers/agents (short names, default model/thinking, installed/status/statusLabel/setupHint) and pending CLI enables. Rescan is read-only; refresh_models=true asks T3 to refresh model catalogs when available. T3 settings are modified only via explicit confirmed API actions.",
         {
-            "agent": {"type": "string", "description": "可选按 Agent 缩写/别名/driverKind 过滤 Provider。"},
-            "rescan": {"type": "boolean", "description": "可选强制重新扫描本机已安装 CLI 并同步启用状态，默认 false（使用 60 秒缓存）。"},
+            "agent": {"type": "string", "description": "Optional filter by agent token/alias/driverKind."},
+            "rescan": {"type": "boolean", "description": "Force a read-only rescan of installed local CLIs and refresh model catalog, default false."},
+            "refresh_models": {"type": "boolean", "description": "Refresh T3 provider/model catalog when supported, default false."},
         },
         [],
     ),
@@ -991,7 +1218,7 @@ def register(ctx) -> None:
             handler=handler,
             is_async=False,
             description=description,
-            emoji="🤖",
+            emoji="local_t3",
         )
     if hasattr(ctx, "register_skill"):
         try:
@@ -1008,25 +1235,18 @@ def register(ctx) -> None:
             ctx.register_command(
                 "t3",
                 handler=_handle_slash_t3,
-                description="本地 T3 Code 子 Agent：/t3 list 查看已就绪 Agent 与活跃子 Agent；/t3 <缩写> <任务> 派发；/t3 :<alias> <任务> 复用。",
-                args_hint="<list|缩写|别名> [任务]",
+                description="Local T3 Code sub-agents: /t3 list; /t3 <abbr> <task>; /t3 :<alias> <task>.",
+                args_hint="<list|abbr|alias> [task]",
                 argument_mode="text",
                 busy_policy="dispatch",
             )
         except Exception:
             pass
 
-        # Startup auto-discovery: scan installed local CLIs, auto-enable them in T3 settings,
-        # then register /t3-<shortName> for every ready or needs-auth (installed) provider.
-        # Best-effort only: never block or crash gateway startup.
+        # Startup discovery is strictly read-only: detect local CLIs and register slash commands.
         scan: dict[str, Any] = {}
         try:
-            scan = discover_and_sync_local_clis(auto_enable=True, force=True)
-            if scan.get("settingsUpdated"):
-                try:
-                    time.sleep(1.0)
-                except Exception:
-                    pass
+            scan = discover_and_sync_local_clis(auto_enable=False, force=True)
         except Exception:
             scan = {}
         detected = scan.get("detected") if isinstance(scan.get("detected"), dict) else None
@@ -1052,7 +1272,6 @@ def register(ctx) -> None:
                 seen_shorts.add(short)
                 cmd_targets.append((short, p.get("displayName") or short))
         else:
-            # T3 temporarily unreachable/unhelpful: fall back to locally detected CLIs.
             for driver in installed_drivers:
                 short = provider_short_name(driver)
                 if not short or short in seen_shorts:
@@ -1067,8 +1286,8 @@ def register(ctx) -> None:
                 ctx.register_command(
                     cmd_name,
                     handler=_make_agent_command_handler(short),
-                    description=f"用 {display}（@t3-{short}）快速派发本地 T3 Code 子 Agent 任务。",
-                    args_hint="<任务>",
+                    description=f"Dispatch a local T3 Code sub-agent task with {display} (@t3-{short}).",
+                    args_hint="<task>",
                     argument_mode="text",
                     busy_policy="dispatch",
                 )

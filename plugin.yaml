@@ -1,8 +1,8 @@
 name: t3agents
 label: T3Agents
 kind: standalone
-version: 0.9.3
-description: "Bridge Hermes Agent to locally installed third-party coding agents (Pi, Antigravity, Claude Code, Codex, OpenCode, and more) powered by the local T3 Code CLI, with live model/thinking control, native Desktop UI, zero manual MCP setup, and one-click distillation back into Hermes Memory and Skills."
+version: 0.10.0
+description: "Bridge Hermes Agent to locally installed coding-agent CLIs (Pi, Antigravity, Claude Code, Codex, OpenCode, and more) through the local T3 Code service on loopback (127.0.0.1/localhost/::1), with live model/thinking control, profile-isolated state, explicit opt-in full-access mode, visible read-only distillation proposals, and no automatic memory/skill writes."
 author: wangyier999
 license: MIT
 homepage: https://github.com/wangyier999/T3Agents
@@ -16,3 +16,34 @@ provides_tools:
   - local_t3_providers
   - local_t3_read
   - local_t3_send
+optional_env:
+  - name: T3AGENTS_TOKEN
+    description: "Optional profile-scoped T3 bearer token; leave empty to let T3Agents issue and renew a scoped token via the local t3 CLI."
+config_schema:
+  enabled:
+    type: bool
+    default: true
+    label: "Enable T3Agents for this agent profile"
+    description: "Per-profile soft switch; when off, tool calls and panel actions are blocked for this profile only."
+  default_runtime_mode:
+    type: string
+    choices: [approval-required, auto-accept-edits, full-access]
+    default: approval-required
+    label: "Default runtime mode"
+    description: "Default runtime mode for new dispatches. Safe default is approval-required; full-access still requires explicit per-launch confirmation."
+  allow_full_access:
+    type: bool
+    default: false
+    label: "Allow full-access mode for this profile"
+    description: "When enabled, a launch can select full-access only after an explicit per-launch confirmation checkbox."
+  auto_enable_local_clis:
+    type: bool
+    default: false
+    label: "Allow explicit CLI enable prompt"
+    description: "CLI scanning is read-only; T3 settings are modified only after an explicit confirmed Enable action."
+  token:
+    type: secret
+    env: T3AGENTS_TOKEN
+    required: false
+    label: "T3 bearer token (optional)"
+    description: "Optional profile-scoped token read via Hermes get_secret; prefer automatic local t3 auth session issue."

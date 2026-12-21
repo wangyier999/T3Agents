@@ -1,8 +1,8 @@
 {
   "name": "t3agents",
   "label": "T3Agents",
-  "description": "Manage locally installed third-party coding agents in Hermes via T3 Code CLI—with per-task model/thinking control, Mention/Archive/View quick actions, and read-only Distill back into Memory and Skills.",
-  "version": "0.9.3",
+  "description": "Manage locally installed third-party coding agents in Hermes via the local loopback T3 Code service, with per-task model/thinking control, profile-isolated state, explicit full-access opt-in, visible read-only distillation proposals, and English-default i18n.",
+  "version": "0.10.0",
   "icon": "Bot",
   "tab": {
     "hidden": true
