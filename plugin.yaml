@@ -2,7 +2,7 @@ name: t3agents
 label: T3Agents
 kind: standalone
 version: 0.10.0
-description: "Bridge Hermes Agent to locally installed coding-agent CLIs (Pi, Antigravity, Claude Code, Codex, OpenCode, and more) through the local T3 Code service on loopback (127.0.0.1/localhost/::1), with live model/thinking control, per-agent-profile enable and default_runtime_mode configuration, visible read-only distillation proposals, and no automatic memory/skill writes. New sub-agents default to full-access (can be changed per profile via default_runtime_mode to auto-accept-edits or approval-required, and chosen freely for each launch)."
+description: "Bridge Hermes Agent to locally installed coding-agent CLIs (Pi, Antigravity, Claude Code, Codex, OpenCode, and more) through the local T3 Code service on loopback (127.0.0.1/localhost/::1), with live model/thinking control, per-agent-profile enable and default_runtime_mode configuration, visible read-only distillation proposals, and no automatic memory/skill writes. New sub-agents default to approval-required (can be changed per profile via default_runtime_mode to auto-accept-edits or full-access, and chosen freely for each launch); full-access is additionally gated by Hermes's pre_tool_call approval hook. Pending sub-agent approvals are surfaced in the desktop UI with amber alerts and inline Approve/Deny actions."
 author: wangyier999
 license: MIT
 homepage: https://github.com/wangyier999/T3Agents
@@ -16,6 +16,8 @@ provides_tools:
   - local_t3_providers
   - local_t3_read
   - local_t3_send
+provides_hooks:
+  - pre_tool_call
 optional_env:
   - name: T3AGENTS_TOKEN
     description: "Optional profile-scoped T3 bearer token; leave empty to let T3Agents issue and renew a scoped token via the local t3 CLI."
@@ -27,10 +29,10 @@ config_schema:
     description: "Per-profile soft switch; when off, tool calls and panel actions are blocked for this profile only."
   default_runtime_mode:
     type: string
-    choices: [full-access, auto-accept-edits, approval-required]
-    default: full-access
+    choices: [approval-required, auto-accept-edits, full-access]
+    default: approval-required
     label: "Default runtime mode"
-    description: "Default access mode for new sub-agents dispatched in this agent profile. Defaults to full-access; change it per profile to auto-accept-edits or approval-required, and each new sub-agent can still choose any mode supported by its engine."
+    description: "Default access mode for new sub-agents dispatched in this agent profile. Defaults to approval-required; change it per profile to auto-accept-edits or full-access, and each new sub-agent can still choose any mode supported by its engine. full-access launches are gated by Hermes's pre_tool_call approval hook."
   auto_enable_local_clis:
     type: bool
     default: false

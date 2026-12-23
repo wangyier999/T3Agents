@@ -117,7 +117,7 @@ const EN_MESSAGES = {
   'launch.runtime_mode': 'Runtime mode',
   'launch.runtime_mode_default': 'Default (profile setting)',
   'launch.runtime_mode_safe_only': 'Default (this engine only offers elevated runtime modes)',
-  'launch.full_access_warning': 'Full-access grants broad local execution permissions and is the default access mode; you can change the default in plugin settings or pick another mode for each launch.',
+  'launch.full_access_warning': 'Full-access grants broad local execution permissions; new sub-agents default to approval-required, and you can change the default in plugin settings or pick another mode for each launch.',
   'launch.full_access_confirm': 'I understand this grants full local access and I explicitly choose it for this launch.',
   'launch.alias': 'Alias (optional, used for @t3:alias)',
   'launch.alias_placeholder': 'Optional; derived from the task when left empty',
@@ -259,6 +259,15 @@ const EN_MESSAGES = {
   'time.minutes': n => `${n}m ago`,
   'time.hours': n => `${n}h ago`,
   'time.days': n => `${n}d ago`,
+  'approval.pending_badge': 'Pending approval',
+  'approval.pending_tooltip': n => `${n} sub-agent approval(s) waiting`,
+  'approval.approve': 'Approve',
+  'approval.decline': 'Deny',
+  'approval.submitting': 'Submitting...',
+  'approval.approved': 'Approval sent',
+  'approval.declined': 'Request denied',
+  'approval.notify_title': 'T3Agents approval required',
+  'approval.notify_body': (alias, summary) => `@t3:${alias}: ${summary}`,
 }
 
 const ZH_MESSAGES = {
@@ -356,7 +365,7 @@ const ZH_MESSAGES = {
   'launch.runtime_mode': '运行模式',
   'launch.runtime_mode_default': '默认（跟随配置）',
   'launch.runtime_mode_safe_only': '默认（该引擎仅支持高权限模式）',
-  'launch.full_access_warning': 'full-access 会授予较宽的本地执行权限，且现在是默认访问权限；你可以在插件配置中更改默认值，或在每次新建时选择其他模式。',
+  'launch.full_access_warning': 'full-access 会授予较宽的本地执行权限；新建子 Agent 默认使用 approval-required，你可以在插件配置中更改默认值，或在每次新建时选择其他模式。',
   'launch.full_access_confirm': '我已了解 full-access 会授予完整本地访问权限，并明确为本次派发选择它。',
   'launch.alias': '别名（可选，用于 @t3:别名）',
   'launch.alias_placeholder': '可选，留空将按任务自动生成简短别名',
@@ -498,6 +507,15 @@ const ZH_MESSAGES = {
   'time.minutes': n => `${n}分钟前`,
   'time.hours': n => `${n}小时前`,
   'time.days': n => `${n}天前`,
+  'approval.pending_badge': '待审批',
+  'approval.pending_tooltip': n => `有 ${n} 项子 Agent 操作待审批`,
+  'approval.approve': '允许',
+  'approval.decline': '拒绝',
+  'approval.submitting': '提交中…',
+  'approval.approved': '已允许',
+  'approval.declined': '已拒绝',
+  'approval.notify_title': 'T3Agents 子 Agent 需要审批',
+  'approval.notify_body': (alias, summary) => `@t3:${alias}：${summary}`,
 }
 
 function toNestedMessages(flat) {
@@ -623,6 +641,14 @@ function displayAlias(t) {
   return t?.alias || (t?.threadId ? String(t.threadId).slice(0, 12) : 'subagent')
 }
 
+function pendingApprovalCountOf(item) {
+  if (!item) return 0
+  const n = Number(item.pendingApprovalCount)
+  if (Number.isFinite(n) && n > 0) return n
+  if (Array.isArray(item.pendingApprovals)) return item.pendingApprovals.length
+  return item.waitingForApproval ? 1 : 0
+}
+
 function displayProjectName(name, fallback) {
   const s = String(name || '').trim()
   if (!s || s.toLowerCase() === 'no project') return fallback
@@ -701,7 +727,7 @@ function diffModelSignature(oldSig, newSig) {
   return Boolean(oldSig && newSig && oldSig !== newSig)
 }
 
-function reconcileSelection(selection, providers, defaultRuntimeMode = 'full-access') {
+function reconcileSelection(selection, providers, defaultRuntimeMode = 'approval-required') {
   const next = { ...(selection || {}) }
   const provider = (providers || []).find(p => (p.instanceId || p.providerInstanceId) === next.providerId)
   if (next.providerId && !provider && providers && providers.length > 0) {
@@ -721,7 +747,7 @@ function reconcileSelection(selection, providers, defaultRuntimeMode = 'full-acc
   }
   const modes = active?.runtimeModes || []
   if (!next.runtimeMode && modes.length > 0) {
-    const pref = defaultRuntimeMode || 'full-access'
+    const pref = defaultRuntimeMode || 'approval-required'
     if (modes.includes(pref)) {
       next.runtimeMode = pref
     } else {
@@ -1229,6 +1255,41 @@ function notify(kind, message) {
   }
 }
 
+const seenApprovalIds = new Set()
+
+function notifyPendingApprovals(threads) {
+  let changed = false
+  for (const item of threads || []) {
+    const approvals = Array.isArray(item?.pendingApprovals) ? item.pendingApprovals : []
+    for (const ap of approvals) {
+      const rid = String(ap?.requestId || '').trim()
+      if (!rid || seenApprovalIds.has(rid)) continue
+      seenApprovalIds.add(rid)
+      changed = true
+      const alias = displayAlias(item)
+      const summary = ap.summary || ap.command || ap.kind || rid
+      const title = tr('approval.notify_title')
+      const body = tr('approval.notify_body', alias, summary)
+      let sent = false
+      try {
+        if (typeof CTX?.os?.notify === 'function') {
+          const out = CTX.os.notify(title, body)
+          if (out && typeof out.catch === 'function') out.catch(() => {})
+          sent = true
+        }
+      } catch {
+        // best-effort desktop notification
+      }
+      if (!sent) notify('warning', `${title}: ${body}`)
+    }
+  }
+  if (changed && seenApprovalIds.size > 500) {
+    const keep = Array.from(seenApprovalIds).slice(-400)
+    seenApprovalIds.clear()
+    for (const id of keep) seenApprovalIds.add(id)
+  }
+}
+
 function openExternalUrl(url) {
   if (!url) return false
   if (!isLoopbackUrl(url)) {
@@ -1441,7 +1502,7 @@ const storeState = {
   profileEnabled: true,
   profileUnavailable: false,
   allowFullAccess: false,
-  defaultRuntimeMode: 'full-access',
+  defaultRuntimeMode: 'approval-required',
   threads: [],
   stateInfo: null,
   browserSession: null,
@@ -1619,6 +1680,7 @@ async function refreshThreads(opts = {}) {
         ttlInitialized = true
       }
       setStore(patch)
+      notifyPendingApprovals(patch.threads)
       return patch.threads
     })
     .catch(e => {
@@ -1862,9 +1924,10 @@ const storeActions = {
     return res
   },
   async scanProviders() {
+    // Read-only scan: never writes T3 settings; callers confirm before applying.
     const res = await api('/providers/scan', {
       method: 'POST',
-      body: JSON.stringify({ apply: true, confirm: true, enableDisabled: true }),
+      body: JSON.stringify({ apply: false }),
       timeoutMs: 60000,
     })
     const patch = { lastScan: res }
@@ -1875,10 +1938,12 @@ const storeActions = {
     setStore(patch)
     return res
   },
-  async applyPendingClis(drivers) {
+  async applyPendingClis(drivers, opts = {}) {
+    const body = { apply: true, confirm: true, drivers }
+    if (opts && opts.enableDisabled) body.enableDisabled = true
     const res = await api('/providers/scan', {
       method: 'POST',
-      body: JSON.stringify({ apply: true, confirm: true, drivers }),
+      body: JSON.stringify(body),
       timeoutMs: 60000,
     })
     const patch = { lastScan: res }
@@ -1998,6 +2063,17 @@ function statusDot(status, waitingForInput, t) {
   })
 }
 
+function ApprovalBadge({ t }) {
+  return jsx('span', {
+    className: 'text-[10px] px-1.5 py-0.5 rounded shrink-0 font-medium',
+    style: {
+      color: 'var(--ui-status-warning, #e6b450)',
+      background: 'color-mix(in srgb, var(--ui-status-warning, #e6b450) 12%, transparent)',
+    },
+    children: t('approval.pending_badge'),
+  })
+}
+
 function AgentAvatar({ provider, status, waitingForInput, size = 26, iconSize = 15, className, t }) {
   const effective = waitingForInput ? 'waiting' : status
   const pulsing = RUNNING_PULSE_STATUSES.has(effective)
@@ -2083,9 +2159,21 @@ function ProviderTools({ compact = false, includeThreads = false, t }) {
     if (scanning) return
     setScanning(true)
     try {
-      const res = await storeActions.scanProviders()
+      let res = await storeActions.scanProviders()
+      const pending = Array.isArray(res?.pendingEnable) ? res.pendingEnable : []
+      const disabled = Array.isArray(res?.disabledInstalled) ? res.disabledInstalled : []
+      const toEnable = Array.from(new Set([...pending, ...disabled]))
+      let applied = null
+      if (
+        toEnable.length > 0 &&
+        typeof window !== 'undefined' &&
+        window.confirm(t('cli.enable_confirm', toEnable.join(', ')))
+      ) {
+        applied = await storeActions.applyPendingClis(toEnable, { enableDisabled: true })
+      }
+      if (applied) res = applied
       const installed = (res?.installedAgents || []).length || (res?.installedDrivers || []).length
-      const newlyEnabled = res?.applied?.newlyEnabled || res?.newlyEnabled || []
+      const newlyEnabled = applied?.applied?.newlyEnabled || applied?.newlyEnabled || res?.newlyEnabled || []
       notify('success', t('scan.summary', installed, res?.readyCount || 0, newlyEnabled))
     } catch (e) {
       notify('error', `${t('cli.scan_failed')}: ${localizedError(e, t)}`)
@@ -2390,7 +2478,7 @@ function LaunchForm({ defaultWorkspace, hermesSessionId, sessionIds, onLaunched,
   useEffect(() => {
     if (runtimeModes.length === 0) return
     if (!runtimeMode || !runtimeModes.includes(runtimeMode)) {
-      const pref = snap.defaultRuntimeMode || 'full-access'
+      const pref = snap.defaultRuntimeMode || 'approval-required'
       const next = runtimeModes.includes(pref) ? pref : runtimeModes[0]
       setRuntimeMode(next || '')
     }
@@ -3038,6 +3126,7 @@ function ThreadDetail({ threadId, canGoBack, onBack, onOpenThread, onSwitchThrea
   const [draft, setDraft] = useState('')
   const [sending, setSending] = useState(false)
   const [busyAction, setBusyAction] = useState(false)
+  const [respondingApproval, setRespondingApproval] = useState(null)
   const [showChildren, setShowChildren] = useState(false)
   const [editingAlias, setEditingAlias] = useState(false)
   const [aliasInput, setAliasInput] = useState('')
@@ -3243,6 +3332,7 @@ function ThreadDetail({ threadId, canGoBack, onBack, onOpenThread, onSwitchThrea
   const isBound = isThreadBound(cachedThread || th, snap.sessionIds)
   const currentAlias = th.alias || cachedThread?.alias || displayAlias({ threadId })
   const pendingCount = (data?.pendingRequests || []).length
+  const pendingApprovals = Array.isArray(data?.pendingApprovals) ? data.pendingApprovals : []
 
   const send = async () => {
     const text = draft.trim()
@@ -3328,7 +3418,7 @@ function ThreadDetail({ threadId, canGoBack, onBack, onOpenThread, onSwitchThrea
     setCfgProviderId(initialRec.providerId || providerIdOf(initProv))
     setCfgModel(thModel || pickDefaultModelId(initProv?.models || []))
     setCfgThinkingLevel(thThinkingExplicit ? (thThinkingLevel || '') : '')
-    setCfgRuntimeMode(thRuntimeMode || initialRec.runtimeMode || snap.defaultRuntimeMode || 'full-access')
+    setCfgRuntimeMode(thRuntimeMode || initialRec.runtimeMode || snap.defaultRuntimeMode || 'approval-required')
     setCfgError(null)
     setCfgOpen(true)
   }
@@ -3377,6 +3467,25 @@ function ThreadDetail({ threadId, canGoBack, onBack, onOpenThread, onSwitchThrea
       notify('error', `${t('detail.cfg_update_failed')}: ${msg}`)
     } finally {
       setCfgSaving(false)
+    }
+  }
+
+  const respondApproval = async (ap, decision) => {
+    const rid = ap?.requestId
+    if (!rid || respondingApproval) return
+    setRespondingApproval(rid)
+    try {
+      await api('/thread/approval/respond', {
+        method: 'POST',
+        body: JSON.stringify({ threadId, requestId: rid, decision }),
+      })
+      notify('success', decision === 'decline' ? t('approval.declined') : t('approval.approved'))
+      await load({ initial: false })
+      refreshThreads({ force: true })
+    } catch (e) {
+      notify('error', localizedError(e, t))
+    } finally {
+      setRespondingApproval(null)
     }
   }
 
@@ -3474,7 +3583,7 @@ function ThreadDetail({ threadId, canGoBack, onBack, onOpenThread, onSwitchThrea
         ],
       }),
 
-      pendingCount > 0
+      pendingCount > 0 || pendingApprovals.length > 0
         ? jsx('div', {
             className: 'px-4 py-2 text-[11.5px] shrink-0',
             style: {
@@ -3482,7 +3591,46 @@ function ThreadDetail({ threadId, canGoBack, onBack, onOpenThread, onSwitchThrea
               background: 'color-mix(in srgb, var(--ui-status-warning, #e6b450) 10%, transparent)',
               color: 'var(--ui-status-warning, #e6b450)',
             },
-            children: t('detail.pending_n', pendingCount),
+            children: pendingApprovals.length === 0
+              ? t('detail.pending_n', pendingCount)
+              : jsxs('div', {
+                  className: 'flex flex-col gap-1.5',
+                  children: [
+                    pendingCount > 0 ? jsx('div', { children: t('detail.pending_n', pendingCount) }) : null,
+                    ...pendingApprovals.map(ap => jsxs('div', {
+                      className: 'flex items-center gap-2 flex-wrap',
+                      children: [
+                        jsxs('div', {
+                          className: 'flex-1 min-w-0 flex flex-col gap-0.5',
+                          children: [
+                            jsx('span', {
+                              className: 'truncate font-medium',
+                              title: ap.command || ap.summary || ap.requestId,
+                              children: ap.summary || ap.command || ap.kind || ap.requestId,
+                            }),
+                            ap.command && ap.command !== ap.summary
+                              ? jsx('span', { className: 'truncate text-[10.5px] opacity-80', title: ap.command, children: ap.command })
+                              : null,
+                          ],
+                        }),
+                        jsx('button', {
+                          type: 'button',
+                          className: 't3l-btn-accent',
+                          disabled: respondingApproval != null,
+                          onClick: () => respondApproval(ap, 'approve'),
+                          children: respondingApproval === ap.requestId ? t('approval.submitting') : t('approval.approve'),
+                        }),
+                        jsx('button', {
+                          type: 'button',
+                          className: 't3l-btn-soft',
+                          disabled: respondingApproval != null,
+                          onClick: () => respondApproval(ap, 'decline'),
+                          children: t('approval.decline'),
+                        }),
+                      ],
+                    }, ap.requestId)),
+                  ],
+                }),
           })
         : null,
 
@@ -3795,6 +3943,11 @@ function ComposerActionButton() {
     [threads, sessionIds, cwd, snap.ttlDays]
   )
   const runningCount = threads.filter(x => ACTIVE_STATUSES.has(x.status)).length
+  const pendingApprovalTotal = useMemo(
+    () => threads.reduce((sum, x) => sum + pendingApprovalCountOf(x), 0),
+    [threads]
+  )
+  const hasPendingApproval = pendingApprovalTotal > 0
   const badgeCount = runningCount > 0 ? runningCount : (snap.counts?.current ?? currentCount)
 
   if (blocked) return null
@@ -3811,7 +3964,7 @@ function ComposerActionButton() {
 
   return jsxs('button', {
     type: 'button',
-    title: t('brand.entryTitle'),
+    title: hasPendingApproval ? t('approval.pending_tooltip', pendingApprovalTotal) : t('brand.entryTitle'),
     className: 't3l-action-btn',
     'data-open': String(open),
     'aria-haspopup': 'dialog',
@@ -3819,10 +3972,17 @@ function ComposerActionButton() {
     style: { pointerEvents: 'auto' },
     onClick: handleToggle,
     children: [
-      runningCount > 0 ? statusDot('running', false, t) : jsx(T3AgentsIcon, { size: 16, className: 't3l-icon-themed' }),
+      runningCount > 0
+        ? statusDot(hasPendingApproval ? 'waiting' : 'running', false, t)
+        : jsx(T3AgentsIcon, { size: 16, className: 't3l-icon-themed', style: hasPendingApproval ? { color: 'var(--ui-status-warning, #e6b450)' } : undefined }),
       jsx('span', { children: t('brand.name') }),
       badgeCount > 0
-        ? jsx('span', { className: 't3l-count-pill', 'data-running': String(runningCount > 0), children: String(badgeCount) })
+        ? jsx('span', {
+            className: 't3l-count-pill',
+            'data-running': String(runningCount > 0),
+            style: hasPendingApproval ? { background: 'var(--ui-status-warning, #e6b450)', color: '#fff' } : undefined,
+            children: String(badgeCount),
+          })
         : null,
     ],
   })
@@ -3988,6 +4148,8 @@ function ComposerMenuPanel() {
           : (() => {
               const renderRow = item => {
                 const alias = displayAlias(item)
+                const needsApproval = Boolean(item.waitingForApproval || pendingApprovalCountOf(item) > 0)
+                const metaText = [shortModel(item.model), item.hermesProjectName || item.sessionGroupLabel || '', timeAgo(item.updatedAt || item.lastActiveAt, activeLocale || CTX?.i18n?.locale || 'en')].filter(Boolean).join(' · ')
                 return jsxs('div', {
                   className: 't3l-row',
                   children: [
@@ -4002,11 +4164,20 @@ function ComposerMenuPanel() {
                             jsx('span', { className: 'text-[12.5px] font-medium truncate', style: { color: 'var(--ui-text-primary)' }, children: item.title || item.threadId }),
                           ],
                         }),
-                        jsx('div', {
-                          className: 'text-[11px] truncate',
-                          style: { color: 'var(--ui-text-quaternary)' },
-                          children: [shortModel(item.model), item.hermesProjectName || item.sessionGroupLabel || '', timeAgo(item.updatedAt || item.lastActiveAt, activeLocale || CTX?.i18n?.locale || 'en')].filter(Boolean).join(' · '),
-                        }),
+                        needsApproval
+                          ? jsxs('div', {
+                              className: 'text-[11px] flex items-center gap-1.5 min-w-0',
+                              style: { color: 'var(--ui-text-quaternary)' },
+                              children: [
+                                jsx('span', { className: 'truncate', children: metaText }),
+                                jsx(ApprovalBadge, { t }),
+                              ],
+                            })
+                          : jsx('div', {
+                              className: 'text-[11px] truncate',
+                              style: { color: 'var(--ui-text-quaternary)' },
+                              children: metaText,
+                            }),
                       ],
                     }),
                     jsxs('div', {
@@ -4157,6 +4328,8 @@ function DirectiveCard({ attrs, streaming }) {
   const status = live?.status || attrs?.status || (streaming ? 'running' : 'completed')
   const model = shortModel(live?.model || attrs?.model)
   const title = live?.title || attrs?.title || attrs?.preview || t('brand.name')
+  const needsApproval = Boolean(live?.waitingForApproval || pendingApprovalCountOf(live) > 0)
+  const metaText = [t(`status.${status}`), model].filter(Boolean).join(' · ')
   return jsxs('div', {
     className: 't3l-directive-card',
     children: [
@@ -4171,11 +4344,20 @@ function DirectiveCard({ attrs, streaming }) {
               jsx('span', { className: 'text-[12.5px] font-medium truncate', style: { color: 'var(--ui-text-primary)' }, children: title }),
             ],
           }),
-          jsx('div', {
-            className: 'text-[11px] truncate',
-            style: { color: 'var(--ui-text-quaternary)' },
-            children: [t(`status.${status}`), model].filter(Boolean).join(' · '),
-          }),
+          needsApproval
+            ? jsxs('div', {
+                className: 'text-[11px] flex items-center gap-1.5 min-w-0',
+                style: { color: 'var(--ui-text-quaternary)' },
+                children: [
+                  jsx('span', { className: 'truncate', children: metaText }),
+                  jsx(ApprovalBadge, { t }),
+                ],
+              })
+            : jsx('div', {
+                className: 'text-[11px] truncate',
+                style: { color: 'var(--ui-text-quaternary)' },
+                children: metaText,
+              }),
         ],
       }),
       jsxs('div', {
@@ -4543,6 +4725,7 @@ function T3LocalPage() {
                                   jsx('span', { className: 'shrink-0', children: timeAgo(item.updatedAt || item.lastActiveAt, activeLocale || CTX?.i18n?.locale || 'en') }),
                                   subCount > 0 ? jsx('span', { className: 'shrink-0', children: `· ${t('console.children_n', subCount)}` }) : null,
                                   bound ? jsx('span', { className: 'shrink-0 font-medium', style: { color: 'var(--ui-accent)' }, children: t('console.bound') }) : null,
+                                  item.waitingForApproval || pendingApprovalCountOf(item) > 0 ? jsx(ApprovalBadge, { t }) : null,
                                 ],
                               }),
                             ],

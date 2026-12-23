@@ -90,6 +90,7 @@ def _safe_discover(force: bool = False) -> dict[str, Any]:
             "newlyEnabled": [],
             "pendingEnable": [],
             "pendingEnableDetails": [],
+            "disabledInstalled": [],
             "settingsUpdated": False,
             "wouldUpdateSettings": False,
             "settingsPath": "",
@@ -152,6 +153,7 @@ def _provider_payload(
         "newlyEnabled": [],
         "pendingEnable": scan.get("pendingEnable") or [],
         "pendingEnableDetails": scan.get("pendingEnableDetails") or [],
+        "disabledInstalled": scan.get("disabledInstalled") or [],
         "wouldUpdateSettings": bool(scan.get("wouldUpdateSettings")),
         "settingsUpdated": False,
         "settingsPath": scan.get("settingsPath") or "",
@@ -369,6 +371,7 @@ async def get_state():
             "modelSignature": signature,
             "providersUpdatedAt": updated_at,
             "pendingEnable": pending_enable,
+            "disabledInstalled": scan.get("disabledInstalled") or [],
             "wouldUpdateSettings": bool(scan.get("wouldUpdateSettings")),
             "currentSessionIds": session_ids,
             **profile,
@@ -610,13 +613,58 @@ async def post_threads(request: Request):
             cwd=body.get("cwd") or None,
             project_id=body.get("projectId") or body.get("project_id") or None,
         )
+        try:
+            pending_map = await core.list_pending_approvals_async()
+        except Exception:
+            pending_map = {}
+        enriched: list[dict[str, Any]] = []
+        pending_total = 0
+        for raw_item in res["items"]:
+            item = dict(raw_item)
+            tid = str(item.get("threadId") or "")
+            approvals = pending_map.get(tid) or []
+            count = len(approvals)
+            item["pendingApprovals"] = approvals[:3]
+            item["pendingApprovalCount"] = count
+            item["waitingForApproval"] = count > 0
+            if count > 0:
+                pending_total += count
+                item["waitingForInput"] = bool(item.get("waitingForInput") or approvals)
+            enriched.append(item)
         return {
-            "threads": res["items"],
-            "total": len(res["items"]),
+            "threads": enriched,
+            "total": len(enriched),
             "counts": res["counts"],
             "expiredCount": res["expiredCount"],
             "boundCount": res["boundCount"],
             "ttlDays": res["ttlDays"],
+            "pendingApprovalTotal": pending_total,
+        }
+    except Exception as exc:
+        _raise_http(exc)
+
+
+@router.post("/thread/approval/respond")
+async def post_thread_approval_respond(request: Request):
+    try:
+        _require_profile_enabled()
+        body = await _json(request)
+        thread_id = str(body.get("threadId") or "").strip()
+        request_id = str(body.get("requestId") or "").strip()
+        decision = body.get("decision")
+        if not thread_id:
+            raise core.T3LocalError(400, "threadId is required.", code="thread_id_required")
+        if not request_id:
+            raise core.T3LocalError(400, "requestId is required.", code="request_id_required")
+        if decision is None or str(decision).strip() == "":
+            raise core.T3LocalError(400, "decision is required.", code="decision_required")
+        res = await core.respond_thread_approval_async(thread_id, request_id, str(decision))
+        return {
+            "ok": True,
+            "threadId": res.get("threadId", thread_id),
+            "requestId": res.get("requestId", request_id),
+            "decision": res.get("decision", decision),
+            "result": res.get("result"),
         }
     except Exception as exc:
         _raise_http(exc)
@@ -668,11 +716,15 @@ async def get_thread(
         if entry:
             meta.update(core.get_registry().compute_ttl(entry))
 
-        cfg_res, caps_res = await asyncio.gather(
+        cfg_res, caps_res, approvals_res = await asyncio.gather(
             core.call_tool_async("t3_thread_configure", {"threadId": real_tid}, timeout=10.0),
             core.call_tool_async("orchestrator_capabilities", {}, timeout=10.0),
+            core.list_pending_approvals_async(real_tid, timeout=6.0),
             return_exceptions=True,
         )
+        pending_approvals: list[dict[str, Any]] = []
+        if isinstance(approvals_res, dict):
+            pending_approvals = approvals_res.get(real_tid) or []
         providers: list[dict[str, Any]] | None = None
         if isinstance(caps_res, dict):
             try:
@@ -731,7 +783,10 @@ async def get_thread(
             "projectName": meta.get("projectName"),
             "workspaceRoot": meta.get("workspaceRoot"),
             "runCount": parsed.get("runCount") or meta.get("runCount") or 0,
-            "waitingForInput": bool(parsed.get("waitingForInput") or pending),
+            "waitingForInput": bool(parsed.get("waitingForInput") or pending or pending_approvals),
+            "waitingForApproval": bool(pending_approvals),
+            "pendingApprovals": pending_approvals,
+            "pendingApprovalCount": len(pending_approvals),
             "webUrl": meta.get("webUrl") or core.thread_web_url(real_tid),
             "parentThreadId": parsed.get("parent") or meta.get("parentThreadId"),
             "hermesSessions": meta.get("hermesSessions") or [],
@@ -746,6 +801,7 @@ async def get_thread(
             "children": result.get("children") or [],
             "parent": result.get("parent"),
             "pendingRequests": pending,
+            "pendingApprovals": pending_approvals,
             "pagination": result.get("pagination") or {},
             "limitApplied": result.get("limitApplied"),
             "maxCharsPerItemApplied": result.get("maxCharsPerItemApplied"),
@@ -888,7 +944,6 @@ async def post_thread_launch(request: Request):
         thinking_level = thinking_raw.strip() if isinstance(thinking_raw, str) else None
         runtime_mode_raw = body.get("runtimeMode") or body.get("runtime_mode") or ""
         runtime_mode = runtime_mode_raw.strip() if isinstance(runtime_mode_raw, str) else None
-        confirm_full_access = bool(body.get("confirmFullAccess") or body.get("confirm_full_access"))
         wait = bool(body.get("wait", False))
         settings = core.get_profile_settings()
 
@@ -902,7 +957,6 @@ async def post_thread_launch(request: Request):
             thinking_level=thinking_level or None,
             runtime_mode=runtime_mode or None,
             allow_elevated=True,
-            confirm_full_access=confirm_full_access,
             default_runtime_mode=str(settings.get("defaultRuntimeMode") or core.DEFAULT_RUNTIME_MODE),
         )
         model_sel = selection["modelSelection"]
@@ -975,7 +1029,13 @@ async def post_thread_launch(request: Request):
         else:
             launch_args["scratch"] = True
 
-        launched = await core.call_tool_async("t3_thread_launch", launch_args)
+        try:
+            launched = await core.call_tool_async("t3_thread_launch", launch_args)
+        except core.T3LocalError as exc:
+            translated = core.runtime_escalation_error(exc, chosen_mode or "")
+            if translated is not None:
+                raise translated from exc
+            raise
         tid = launched.get("threadId") or (launched.get("thread") or {}).get("threadId") or ""
         if not tid:
             raise HTTPException(502, {"code": "launch_failed", "message": f"t3_thread_launch did not return a threadId: {launched}"})
@@ -1161,7 +1221,11 @@ async def post_thread_archive(request: Request):
         elif older_than_days is not None:
             await _sync_from_t3_async()
             listed = core.get_registry().list_entries(ttl_days=int(older_than_days), include_archived=False)
-            to_archive = [item["threadId"] for item in listed["items"] if item.get("expired")]
+            current_key = core.profile_key()
+            to_archive = [
+                item["threadId"] for item in listed["items"]
+                if item.get("expired") and core.entry_owned_by_profile(item, current_key)
+            ]
         else:
             raise HTTPException(400, "Provide threadId/targets or olderThanDays.")
 

@@ -24,6 +24,7 @@ from .core import (
     current_hermes_session_ids,
     describe_thread_config,
     discover_and_sync_local_clis,
+    entry_owned_by_profile,
     find_or_create_project_sync,
     format_providers,
     get_profile_settings,
@@ -44,6 +45,7 @@ from .core import (
     resolve_dispatch_selection,
     resolve_session_aliases,
     resolve_session_workspace,
+    runtime_escalation_error,
     set_plugin_context,
     set_thread_runtime_mode,
     suggest_task_alias_with_source,
@@ -77,6 +79,7 @@ def _safe_discover(force: bool = False) -> dict[str, Any]:
             "newlyEnabled": [],
             "pendingEnable": [],
             "pendingEnableDetails": [],
+            "disabledInstalled": [],
             "settingsUpdated": False,
             "wouldUpdateSettings": False,
             "settingsPath": "",
@@ -336,7 +339,6 @@ def _handle_dispatch(args: dict[str, Any], **_kw) -> str:
         thinking_raw = _first_str(args, ("thinking_level", "thinkingLevel", "effort", "reasoning_effort"), default=None)
         thinking_level = thinking_raw if isinstance(thinking_raw, str) and thinking_raw.strip() else None
         runtime_mode = _str_arg(args, "runtime_mode") or _str_arg(args, "runtimeMode") or ""
-        confirm_full_access = bool(args.get("confirm_full_access") or args.get("confirmFullAccess"))
         wait = bool(args.get("wait", True))
         timeout_ms = int(args.get("timeout_ms") or 45000)
         reg = get_registry()
@@ -392,7 +394,6 @@ def _handle_dispatch(args: dict[str, Any], **_kw) -> str:
             thinking_level=thinking_level,
             runtime_mode=runtime_mode or None,
             allow_elevated=True,
-            confirm_full_access=confirm_full_access,
             default_runtime_mode=_default_runtime_mode(),
         )
         model_sel = selection["modelSelection"]
@@ -433,7 +434,13 @@ def _handle_dispatch(args: dict[str, Any], **_kw) -> str:
         else:
             launch_args["scratch"] = True
 
-        launched = call_tool_sync("t3_thread_launch", launch_args)
+        try:
+            launched = call_tool_sync("t3_thread_launch", launch_args)
+        except T3LocalError as exc:
+            translated = runtime_escalation_error(exc, chosen_mode or "")
+            if translated is not None:
+                raise translated from exc
+            raise
         tid = launched.get("threadId") or (launched.get("thread") or {}).get("threadId") or ""
         if not tid:
             return _json_err(T3LocalError(502, f"t3_thread_launch did not return a threadId: {launched}", code="launch_failed"))
@@ -722,7 +729,11 @@ def _handle_cleanup(args: dict[str, Any], **_kw) -> str:
                     to_archive.append(entry)
         else:
             listed = reg.list_entries(ttl_days=older_than_days, include_archived=False)
-            to_archive = [item for item in listed["items"] if item.get("expired")]
+            current_key = profile_key()
+            to_archive = [
+                item for item in listed["items"]
+                if item.get("expired") and entry_owned_by_profile(item, current_key)
+            ]
 
         archived_ids: list[str] = []
         errors: list[dict[str, str]] = []
@@ -806,6 +817,7 @@ def _handle_providers(args: dict[str, Any], **_kw) -> str:
             "newlyEnabled": [],
             "pendingEnable": scan.get("pendingEnable") or [],
             "pendingEnableDetails": scan.get("pendingEnableDetails") or [],
+            "disabledInstalled": scan.get("disabledInstalled") or [],
             "wouldUpdateSettings": bool(scan.get("wouldUpdateSettings")),
             "settingsUpdated": False,
             "settingsPath": scan.get("settingsPath") or "",
@@ -1088,10 +1100,104 @@ def _make_agent_command_handler(short: str):
     return _handler
 
 
+def _approval_decision(message: str, rule_key: str = "t3agents:full_access") -> dict[str, Any]:
+    return {"action": "approve", "message": message, "rule_key": rule_key}
+
+
+def _resolve_thread_runtime_mode(entry: dict[str, Any] | None) -> str:
+    """Resolve an existing thread's runtimeMode from the registry, falling back to T3 configure."""
+    if not isinstance(entry, dict):
+        return ""
+    mode = str(entry.get("runtimeMode") or "")
+    if mode:
+        return mode
+    tid = str(entry.get("threadId") or "")
+    if not tid:
+        return ""
+    try:
+        cfg = call_tool_sync("t3_thread_configure", {"threadId": tid}, timeout=5.0)
+        return str((cfg or {}).get("runtimeMode") or "")
+    except Exception:
+        return ""
+
+
+def _pre_tool_call_hook(tool_name: str = "", args: dict[str, Any] | None = None, **_kw) -> dict[str, Any] | None:
+    """Ask the host human-approval gate before any full-access dispatch/send/switch action."""
+    if tool_name not in ("local_t3_dispatch", "local_t3_send", "local_t3_configure"):
+        return None
+    a = args if isinstance(args, dict) else {}
+    try:
+        if tool_name == "local_t3_dispatch":
+            alias_raw = a.get("alias") if isinstance(a.get("alias"), str) else ""
+            explicit_alias = normalize_target(alias_raw) if alias_raw.strip() else None
+            title_raw = a.get("title") if isinstance(a.get("title"), str) else ""
+            title_arg = title_raw.strip()
+            reuse_existing = bool(explicit_alias and (bool(a.get("reuse")) or not title_arg))
+            if reuse_existing:
+                reg = get_registry()
+                entry = reg.resolve(explicit_alias) if explicit_alias else None
+                if entry is None:
+                    try:
+                        _sync_registry_sync()
+                    except Exception:
+                        pass
+                    entry = reg.resolve(explicit_alias) if explicit_alias else None
+                if entry is None:
+                    return None
+                mode = _resolve_thread_runtime_mode(entry)
+                if core._is_elevated_mode(mode):
+                    alias = entry.get("alias") or explicit_alias
+                    return _approval_decision(
+                        f"Allow T3Agents to send work to full-access sub-agent '@t3:{alias}'?"
+                    )
+                return None
+            runtime_mode = _str_arg(a, "runtime_mode") or _str_arg(a, "runtimeMode")
+            eff_mode = core._normalize_runtime_mode(runtime_mode) if runtime_mode else _default_runtime_mode()
+            if core._is_elevated_mode(eff_mode):
+                return _approval_decision("Allow T3Agents to launch a sub-agent in full-access mode?")
+            return None
+
+        if tool_name == "local_t3_send":
+            target = _target_from_args(a)
+            if not target:
+                return None
+            reg = get_registry()
+            entry = reg.resolve(target)
+            if entry is None:
+                try:
+                    _sync_registry_sync()
+                except Exception:
+                    pass
+                entry = reg.resolve(target)
+            if entry is None:
+                return None
+            mode = _resolve_thread_runtime_mode(entry)
+            if core._is_elevated_mode(mode):
+                alias = entry.get("alias") or target
+                return _approval_decision(
+                    f"Allow T3Agents to send work to full-access sub-agent '@t3:{alias}'?"
+                )
+            return None
+
+        if tool_name == "local_t3_configure":
+            raw_mode = _first_str(a, ("runtime_mode", "runtimeMode"), default="")
+            if isinstance(raw_mode, str) and raw_mode.strip():
+                norm = core._normalize_runtime_mode(raw_mode)
+                if core._is_elevated_mode(norm):
+                    target = _target_from_args(a) or "sub-agent"
+                    return _approval_decision(
+                        f"Allow T3Agents to switch sub-agent '{target}' to full-access mode?"
+                    )
+            return None
+    except Exception:
+        return None
+    return None
+
+
 _TOOLS: dict[str, tuple[Any, str, dict[str, Any], list[str]]] = {
     "local_t3_dispatch": (
         _handle_dispatch,
-        "Dispatch a new local T3 Code sub-agent (agent token such as pi/cc/codex/agy, model, thinking level) or reuse an existing alias. Defaults to Pi when ready, the profile default runtime mode (full-access by default; change default_runtime_mode in plugin settings per profile), and a short task alias derived from title/message. Any runtime mode supported by the chosen engine can be selected directly. Omitted workspace binds to the current session's Hermes project/workspace automatically.",
+        "Dispatch a new local T3 Code sub-agent (agent token such as pi/cc/codex/agy, model, thinking level) or reuse an existing alias. Defaults to Pi when ready, the profile default runtime mode (approval-required by default; change default_runtime_mode in plugin settings per profile), and a short task alias derived from title/message. Any runtime mode supported by the chosen engine can be selected directly; choosing full-access requires host human approval via Hermes's pre_tool_call gate. Omitted workspace binds to the current session's Hermes project/workspace automatically.",
         {
             "message": {"type": "string", "description": "Self-contained task prompt for the sub-agent (no scheduling meta-instructions)."},
             "alias": {"type": "string", "description": "Optional short task alias (2-3 lowercase kebab-case words, <=16 chars, no engine/model noise). Leave empty to let the backend derive one; explicit @t3:<alias> reuses only when reuse=true or title is omitted."},
@@ -1108,8 +1214,7 @@ _TOOLS: dict[str, tuple[Any, str, dict[str, Any], list[str]]] = {
             "hermes_session_id": {"type": "string", "description": "Optional Hermes session ID (aliases are merged automatically)."},
             "hermes_session_ids": {"type": "array", "items": {"type": "string"}, "description": "Optional list of Hermes session alias IDs."},
             "title": {"type": "string", "description": "Optional thread title (cleaned if omitted)."},
-            "runtime_mode": {"type": "string", "description": "Optional runtime mode (full-access, auto-accept-edits, approval-required); defaults to the profile default_runtime_mode (full-access by default). Any mode supported by the engine can be selected directly."},
-            "confirm_full_access": {"type": "boolean", "description": "Compatibility-only flag retained for old callers; full-access no longer requires per-launch confirmation."},
+            "runtime_mode": {"type": "string", "description": "Optional runtime mode (approval-required, auto-accept-edits, full-access); defaults to the profile default_runtime_mode (approval-required by default). full-access requires host human approval through Hermes's pre_tool_call hook."},
             "wait": {"type": "boolean", "description": "Wait for this turn and read the reply/status, default true."},
             "timeout_ms": {"type": "integer", "description": "Wait timeout in milliseconds (max 45000), default 45000."},
         },
@@ -1167,7 +1272,7 @@ _TOOLS: dict[str, tuple[Any, str, dict[str, Any], list[str]]] = {
             "workspace": {"type": "string", "description": "Optional workspace path filter."},
             "hermes_session_id": {"type": "string", "description": "Optional current Hermes session ID for bound category."},
             "hermes_session_ids": {"type": "array", "items": {"type": "string"}, "description": "Optional list of Hermes session alias IDs."},
-            "ttl_days": {"type": "integer", "description": "Expiry window in days, default profile setting (7; 0 disables expiry)."},
+            "ttl_days": {"type": "integer", "description": "Expiry window in days, default profile setting (14; 0 disables expiry)."},
             "include_archived": {"type": "boolean", "description": "Include archived threads, default false."},
             "only_bound": {"type": "boolean", "description": "Only list threads bound to current session, default false."},
             "cwd": {"type": "string", "description": "Optional current working directory for same-project classification."},
@@ -1177,9 +1282,9 @@ _TOOLS: dict[str, tuple[Any, str, dict[str, Any], list[str]]] = {
     ),
     "local_t3_cleanup": (
         _handle_cleanup,
-        "Archive local T3 sub-agents idle beyond the given days, or archive explicit targets.",
+        "Archive local T3 sub-agents idle beyond the given days (only threads created/bound by this Hermes profile when targets are omitted), or archive explicit targets.",
         {
-            "older_than_days": {"type": "integer", "description": "Idle days threshold, default 7."},
+            "older_than_days": {"type": "integer", "description": "Idle days threshold, default 14."},
             "dry_run": {"type": "boolean", "description": "Preview candidates without archiving, default false."},
             "targets": {"type": "array", "items": {"type": "string"}, "description": "Optional explicit targets (@t3:<alias>/alias/threadId)."},
         },
@@ -1187,7 +1292,7 @@ _TOOLS: dict[str, tuple[Any, str, dict[str, Any], list[str]]] = {
     ),
     "local_t3_providers": (
         _handle_providers,
-        "List local T3 Providers/agents (short names, default model/thinking, installed/status/statusLabel/setupHint) and pending CLI enables. Rescan is read-only; refresh_models=true asks T3 to refresh model catalogs when available. T3 settings are modified only via explicit confirmed API actions.",
+        "List local T3 Providers/agents (short names, default model/thinking, installed/status/statusLabel/setupHint), pending CLI enables, and installed-but-disabled CLIs. Rescan is read-only; refresh_models=true asks T3 to refresh model catalogs when available. T3 settings are modified only via explicit confirmed API actions.",
         {
             "agent": {"type": "string", "description": "Optional filter by agent token/alias/driverKind."},
             "rescan": {"type": "boolean", "description": "Force a read-only rescan of installed local CLIs and refresh model catalog, default false."},
@@ -1206,6 +1311,11 @@ def register(ctx) -> None:
         set_plugin_context(ctx)
     except Exception:
         pass
+    if hasattr(ctx, "register_hook"):
+        try:
+            ctx.register_hook("pre_tool_call", _pre_tool_call_hook)
+        except Exception:
+            pass
     for name, (handler, description, properties, required) in _TOOLS.items():
         parameters: dict[str, Any] = {"type": "object", "properties": properties}
         if required:

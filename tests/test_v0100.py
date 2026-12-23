@@ -1,6 +1,7 @@
 """T3Agents v0.10.0 unit tests (stdlib unittest; temporary profiles only)."""
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -221,14 +222,14 @@ class RuntimeModeTests(unittest.TestCase):
             core.reset_profile_home(tok)
         self.tmp.cleanup()
 
-    def test_default_full_access_and_free_selection(self):
-        self.assertEqual(core.DEFAULT_RUNTIME_MODE, "full-access")
+    def test_default_approval_required_and_free_selection(self):
+        self.assertEqual(core.DEFAULT_RUNTIME_MODE, "approval-required")
         providers = core.format_providers({"providers": [_provider()]})
         sel = core.resolve_dispatch_selection(providers)
-        self.assertEqual(sel["runtimeMode"], "full-access")
-        self.assertTrue(sel["elevated"])
+        self.assertEqual(sel["runtimeMode"], "approval-required")
+        self.assertFalse(sel["elevated"])
         self.assertFalse(sel["requiresElevatedOptIn"])
-        # full-access can be selected directly without allow_elevated / confirm_full_access
+        # full-access can be selected explicitly (gated by the host pre_tool_call hook)
         sel2 = core.resolve_dispatch_selection(providers, runtime_mode="full-access")
         self.assertEqual(sel2["runtimeMode"], "full-access")
         self.assertTrue(sel2["runtimeModeExplicit"])
@@ -251,7 +252,7 @@ class RuntimeModeTests(unittest.TestCase):
         self.assertEqual(sel6["runtimeMode"], "auto-accept-edits")
         # unsupported explicit mode falls back with a notice instead of 403
         sel7 = core.resolve_dispatch_selection(providers, runtime_mode="bogus-mode")
-        self.assertEqual(sel7["runtimeMode"], "full-access")
+        self.assertEqual(sel7["runtimeMode"], "approval-required")
         self.assertTrue(any(n.get("code") == "runtime_mode_fallback" for n in sel7.get("fallbackNotices") or []))
 
     def test_only_elevated_provider_uses_full_access_default(self):
@@ -263,7 +264,7 @@ class RuntimeModeTests(unittest.TestCase):
 
     def test_profile_settings_and_configurable_default(self):
         self.assertTrue(core.is_profile_enabled())
-        self.assertEqual(core.get_profile_settings()["defaultRuntimeMode"], "full-access")
+        self.assertEqual(core.get_profile_settings()["defaultRuntimeMode"], "approval-required")
         core.update_profile_settings(enabled=False)
         self.assertFalse(core.is_profile_enabled())
         core.update_profile_settings(enabled=True, defaultRuntimeMode="approval-required")
@@ -308,7 +309,7 @@ class RuntimeModeTests(unittest.TestCase):
         self.assertTrue(settings["enabled"])
         self.assertEqual(settings["defaultRuntimeMode"], "approval-required")
 
-    def test_legacy_profile_json_default_migrates_to_full_access(self):
+    def test_legacy_profile_json_value_is_preserved(self):
         path = core.profile_file(self.home)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({
@@ -317,7 +318,7 @@ class RuntimeModeTests(unittest.TestCase):
             "defaultRuntimeMode": "approval-required",
         }), encoding="utf-8")
         settings = core.get_profile_settings(self.home)
-        self.assertEqual(settings["defaultRuntimeMode"], "full-access")
+        self.assertEqual(settings["defaultRuntimeMode"], "approval-required")
 
 
 class SettingsWriteTests(unittest.TestCase):
@@ -605,7 +606,7 @@ class VersionAndMetadataTests(unittest.TestCase):
         plugin_yaml = (root / "plugin.yaml").read_text(encoding="utf-8")
         self.assertIn("type: string", plugin_yaml)
         self.assertNotIn("type: enum", plugin_yaml)
-        self.assertIn("default: full-access", plugin_yaml)
+        self.assertIn("default: approval-required", plugin_yaml)
         self.assertNotIn("allow_full_access:", plugin_yaml)
         readme = (root / "README.md").read_text(encoding="utf-8")
         self.assertIn("loopback", readme.lower())
@@ -689,6 +690,488 @@ class VersionAndMetadataTests(unittest.TestCase):
         url = core.ws_base_url()
         self.assertTrue(url.startswith("ws://127.0.0.1:") or url.startswith("wss://127.0.0.1:") or url.startswith("ws://localhost"))
         self.assertIn("orchestrationProtocol=2", url)
+
+
+class PreToolCallApprovalHookTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name) / "profiles" / "agentH"
+        self.home.mkdir(parents=True)
+        self.tokens = [core.set_profile_home(self.home)]
+
+    def tearDown(self):
+        for tok in reversed(self.tokens):
+            core.reset_profile_home(tok)
+        self.tmp.cleanup()
+
+    def test_dispatch_non_elevated_returns_none_and_full_access_asks_approval(self):
+        hook = t3agents._pre_tool_call_hook
+        self.assertIsNone(hook(tool_name="local_t3_read", args={"target": "x"}))
+        self.assertIsNone(hook(tool_name="local_t3_dispatch", args={"message": "hello"}))
+        self.assertIsNone(hook(tool_name="local_t3_dispatch", args={"message": "hello", "runtime_mode": "approval-required"}))
+        self.assertIsNone(hook(tool_name="local_t3_dispatch", args={"message": "hello", "runtime_mode": "auto-accept-edits"}))
+        res = hook(tool_name="local_t3_dispatch", args={"message": "hello", "runtime_mode": "full-access"})
+        self.assertEqual(res, {
+            "action": "approve",
+            "message": "Allow T3Agents to launch a sub-agent in full-access mode?",
+            "rule_key": "t3agents:full_access",
+        })
+        core.update_profile_settings(defaultRuntimeMode="full-access")
+        res_default = hook(tool_name="local_t3_dispatch", args={"message": "hello"})
+        self.assertEqual(res_default["action"], "approve")
+        self.assertEqual(res_default["rule_key"], "t3agents:full_access")
+        core.update_profile_settings(defaultRuntimeMode="approval-required")
+        self.assertIsNone(hook(tool_name="local_t3_dispatch", args={"message": "hello"}))
+
+    def test_dispatch_reusing_full_access_thread_asks_approval(self):
+        reg = core.get_registry()
+        reg.upsert_thread("th-heavy", alias="heavy", title="Heavy", runtime_mode="full-access")
+        reg.upsert_thread("th-safe", alias="safe", title="Safe", runtime_mode="approval-required")
+        hook = t3agents._pre_tool_call_hook
+        res = hook(tool_name="local_t3_dispatch", args={"message": "x", "alias": "@t3:heavy", "reuse": True})
+        self.assertEqual(res["action"], "approve")
+        self.assertIn("@t3:heavy", res["message"])
+        self.assertEqual(res["rule_key"], "t3agents:full_access")
+        self.assertIsNone(hook(tool_name="local_t3_dispatch", args={"message": "x", "alias": "@t3:safe", "reuse": True}))
+
+    def test_send_to_full_access_thread_asks_approval(self):
+        reg = core.get_registry()
+        reg.upsert_thread("th-heavy2", alias="heavy2", title="Heavy2", runtime_mode="full-access")
+        reg.upsert_thread("th-safe2", alias="safe2", title="Safe2", runtime_mode="approval-required")
+        hook = t3agents._pre_tool_call_hook
+        with mock.patch.object(t3agents, "_sync_registry_sync", return_value=([], [])):
+            res = hook(tool_name="local_t3_send", args={"target": "@t3:heavy2", "message": "go"})
+            self.assertEqual(res["action"], "approve")
+            self.assertIn("@t3:heavy2", res["message"])
+            self.assertEqual(res["rule_key"], "t3agents:full_access")
+            self.assertIsNone(hook(tool_name="local_t3_send", args={"target": "safe2", "message": "go"}))
+            self.assertIsNone(hook(tool_name="local_t3_send", args={"target": "missing", "message": "go"}))
+
+    def test_configure_switching_to_full_access_asks_approval(self):
+        hook = t3agents._pre_tool_call_hook
+        res = hook(tool_name="local_t3_configure", args={"target": "@t3:safe2", "runtime_mode": "full-access"})
+        self.assertEqual(res, {
+            "action": "approve",
+            "message": "Allow T3Agents to switch sub-agent '@t3:safe2' to full-access mode?",
+            "rule_key": "t3agents:full_access",
+        })
+        self.assertIsNone(hook(tool_name="local_t3_configure", args={"target": "@t3:safe2", "runtimeMode": "auto-accept-edits"}))
+        self.assertIsNone(hook(tool_name="local_t3_configure", args={"target": "@t3:safe2"}))
+
+    def test_register_registers_pre_tool_call_hook(self):
+        hooks = []
+
+        class FakeCtx:
+            def register_hook(self, name, callback, **kw):
+                hooks.append((name, callback))
+
+            def register_tool(self, **kw):
+                pass
+
+            def register_skill(self, *a, **kw):
+                pass
+
+            def register_command(self, *a, **kw):
+                pass
+
+        with mock.patch.object(t3agents, "discover_and_sync_local_clis", return_value={}), \
+             mock.patch.object(t3agents, "is_t3_service_reachable", return_value=False):
+            t3agents.register(FakeCtx())
+        self.assertTrue(any(name == "pre_tool_call" and cb is t3agents._pre_tool_call_hook for name, cb in hooks))
+        self.assertNotIn("confirm_full_access", t3agents._TOOLS["local_t3_dispatch"][2])
+
+
+class CleanupScopeTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name) / "profiles" / "agentI"
+        self.home.mkdir(parents=True)
+        self.tokens = [core.set_profile_home(self.home)]
+        old = "2020-01-01T00:00:00+00:00"
+        cur_key = core.profile_key(self.home)
+        reg = core.get_registry()
+        reg._path.parent.mkdir(parents=True, exist_ok=True)
+        reg._path.write_text(json.dumps({"version": 2, "settings": {"ttlDays": 14}, "threads": {
+            "owned": {"alias": "owned", "threadId": "owned", "lastActiveAt": old, "createdByHermes": True, "createdByProfile": cur_key, "hermesSessions": []},
+            "external": {"alias": "external", "threadId": "external", "lastActiveAt": old, "createdByHermes": False, "hermesSessions": []},
+            "legacy-bound": {"alias": "legacy-bound", "threadId": "legacy-bound", "lastActiveAt": old, "hermesSessions": ["s1"]},
+            "legacy-unbound": {"alias": "legacy-unbound", "threadId": "legacy-unbound", "lastActiveAt": old, "hermesSessions": []},
+            "other-profile": {"alias": "other-profile", "threadId": "other-profile", "lastActiveAt": old, "createdByHermes": True, "createdByProfile": "deadbeef", "hermesSessions": []},
+        }}), encoding="utf-8")
+
+    def tearDown(self):
+        for tok in reversed(self.tokens):
+            core.reset_profile_home(tok)
+        self.tmp.cleanup()
+
+    def test_cleanup_without_targets_only_archives_profile_owned_expired_threads(self):
+        archived_calls = []
+
+        def fake_call(name, args=None, timeout=60.0):
+            if name == "t3_thread_organize":
+                archived_calls.append(dict(args or {}))
+                return {}
+            return {}
+
+        with mock.patch.object(t3agents, "_sync_registry_sync", return_value=([], [])), \
+             mock.patch.object(t3agents, "call_tool_sync", side_effect=fake_call):
+            out = json.loads(t3agents._handle_cleanup({"older_than_days": 7}))
+        self.assertTrue(out["ok"])
+        self.assertEqual(sorted(out["archivedIds"]), ["legacy-bound", "owned"])
+        self.assertEqual(sorted(c["threadId"] for c in archived_calls), ["legacy-bound", "owned"])
+        self.assertNotIn("external", out["archivedIds"])
+        self.assertNotIn("legacy-unbound", out["archivedIds"])
+        self.assertNotIn("other-profile", out["archivedIds"])
+
+    def test_cleanup_schema_default_is_14_days(self):
+        desc = t3agents._TOOLS["local_t3_cleanup"][2]["older_than_days"]["description"]
+        self.assertIn("default 14", desc)
+        self.assertNotIn("default 7", desc)
+
+
+class PairUrlFragmentValidationTests(unittest.TestCase):
+    def test_pair_fragment_allowed_only_when_opted_in(self):
+        url = "http://127.0.0.1:3773/pair#token=abc123"
+        with self.assertRaises(core.T3LocalError) as ctx:
+            core.validate_loopback_url(url, name="pairUrl")
+        self.assertEqual(ctx.exception.code, "invalid_endpoint")
+        self.assertEqual(core.validate_loopback_url(url, name="pairUrl", allow_fragment=True), url)
+        for bad in (
+            "http://127.0.0.1:3773/pair?x=1#token=abc",
+            "http://127.0.0.1:3773/pair#token=",
+            "http://127.0.0.1:3773/pair#foo=bar",
+            "http://127.0.0.1:3773/pair#token=bad token",
+            "http://127.0.0.1:3773/pair#token=a&b=1",
+        ):
+            with self.subTest(url=bad):
+                with self.assertRaises(core.T3LocalError):
+                    core.validate_loopback_url(bad, name="pairUrl", allow_fragment=True)
+
+    def test_prepare_browser_open_accepts_hash_pair_url(self):
+        class P:
+            returncode = 0
+            stdout = json.dumps({"credential": "cred-xyz", "expiresAt": "2099-01-01T00:00:00Z"})
+            stderr = ""
+
+        with mock.patch.object(core, "get_browser_pairing_status", return_value={"t3CliFound": True, "status": "unpaired"}), \
+             mock.patch.object(core, "_revoke_stale_browser_pairings", return_value=0), \
+             mock.patch.object(core, "_run_t3_cli", return_value=P()):
+            res = core.prepare_browser_open(force_pair=True)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["pairUrl"], "http://127.0.0.1:3773/pair#token=cred-xyz")
+
+
+class EnglishBackendMessageTests(unittest.TestCase):
+    def test_no_cjk_backend_messages_except_alias_dictionary(self):
+        root = Path(__file__).resolve().parent.parent
+        cjk = re.compile(r"[\u4e00-\u9fff]")
+        core_text = (root / "core.py").read_text(encoding="utf-8")
+        start = core_text.index("_ZH_ALIAS_TERMS")
+        end = core_text.index("def _sanitize_alias_prefix")
+        core_wo_alias = core_text[:start] + core_text[end:]
+        self.assertIsNone(cjk.search(core_wo_alias), "CJK outside _ZH_ALIAS_TERMS in core.py")
+        for rel in ("__init__.py", "dashboard/plugin_api.py"):
+            text = (root / rel).read_text(encoding="utf-8")
+            self.assertIsNone(cjk.search(text), f"CJK backend message in {rel}")
+
+
+class DisabledInstalledCliTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name) / "profiles" / "agentJ"
+        self.home.mkdir(parents=True)
+        self.tokens = [core.set_profile_home(self.home)]
+        self.settings_path = Path(self.tmp.name) / "settings.json"
+        self.settings_path.write_text(json.dumps({
+            "providerInstances": {"codex": {"driver": "codex", "enabled": False}}
+        }, indent=2), encoding="utf-8")
+
+    def tearDown(self):
+        for tok in reversed(self.tokens):
+            core.reset_profile_home(tok)
+        self.tmp.cleanup()
+
+    def test_scan_reports_disabled_installed(self):
+        detected = {
+            "pi": {"driver": "pi", "installed": True, "binaryPath": "/x/pi"},
+            "codex": {"driver": "codex", "installed": True, "binaryPath": "/x/codex"},
+        }
+        with mock.patch.object(core, "scan_installed_clis", return_value=detected), \
+             mock.patch.object(core, "t3_settings_file", return_value=self.settings_path):
+            scan = core.discover_and_sync_local_clis(auto_enable=False, force=True)
+        self.assertEqual(scan["pendingEnable"], ["pi"])
+        self.assertEqual(scan["disabledInstalled"], ["codex"])
+        self.assertTrue(scan["wouldUpdateSettings"])
+        self.assertEqual(self.settings_path.read_text(encoding="utf-8").count('"enabled": false'), 1)
+
+
+class PendingApprovalTests(unittest.TestCase):
+    def test_parse_pending_approvals_from_projection(self):
+        projection = {
+            "thread": {"id": "t1", "title": "Fix bug"},
+            "runtimeRequests": [
+                {
+                    "id": "rr-1",
+                    "kind": "command",
+                    "status": "pending",
+                    "createdAt": "2026-12-23T08:24:37.156Z",
+                },
+                {
+                    "id": "rr-user",
+                    "kind": "user_input",
+                    "status": "pending",
+                    "createdAt": "2026-12-23T08:24:38.000Z",
+                },
+                {
+                    "id": "rr-done",
+                    "kind": "file-change",
+                    "status": "resolved",
+                    "createdAt": "2026-12-23T08:24:39.000Z",
+                },
+            ],
+            "turnItems": [
+                {
+                    "type": "approval_request",
+                    "requestId": "rr-1",
+                    "requestKind": "command",
+                    "prompt": "git status --porcelain",
+                    "reason": "Inspect repository state",
+                    "status": "waiting",
+                    "startedAt": "2026-12-23T08:24:37.156Z",
+                }
+            ],
+        }
+        items = core._pending_approvals_from_projection("t1", projection)
+        self.assertEqual(len(items), 1)
+        item = items[0]
+        self.assertEqual(item["requestId"], "rr-1")
+        self.assertEqual(item["threadId"], "t1")
+        self.assertEqual(item["kind"], "command")
+        self.assertEqual(item["title"], "Fix bug")
+        self.assertEqual(item["command"], "git status --porcelain")
+        self.assertEqual(item["summary"], "git status --porcelain")
+        self.assertEqual(item["detail"], "Inspect repository state")
+        self.assertEqual(item["createdAt"], "2026-12-23T08:24:37.156Z")
+
+    def test_parse_falls_back_to_pending_runtime_request(self):
+        items = core._pending_approvals_from_projection(
+            "t2",
+            {"runtimeRequests": [], "turnItems": []},
+            title="Second thread",
+            pending_runtime_request={"id": "rr-9", "kind": "permission", "createdAt": "2026-12-23T09:00:00Z"},
+        )
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["requestId"], "rr-9")
+        self.assertEqual(items[0]["kind"], "permission")
+        self.assertEqual(items[0]["command"], "permission")
+        self.assertEqual(items[0]["title"], "Second thread")
+
+    def test_respond_thread_approval_wire_payload_and_decision_normalization(self):
+        async def _run(decision):
+            with mock.patch.object(
+                core,
+                "call_ws_rpc_async",
+                new=mock.AsyncMock(return_value={"sequence": 7}),
+            ) as rpc_mock:
+                res = await core.respond_thread_approval_async("t1", "rr-1", decision)
+            return res, rpc_mock
+
+        res, rpc_mock = asyncio.run(_run("approve"))
+        self.assertEqual(res["threadId"], "t1")
+        self.assertEqual(res["requestId"], "rr-1")
+        self.assertEqual(res["decision"], "accept")
+        self.assertEqual(res["result"], {"sequence": 7})
+        tag, payload = rpc_mock.await_args.args
+        self.assertEqual(tag, "orchestration.dispatchCommand")
+        self.assertEqual(payload["type"], "runtime-request.respond")
+        self.assertEqual(payload["threadId"], "t1")
+        self.assertEqual(payload["requestId"], "rr-1")
+        self.assertEqual(payload["decision"], "accept")
+        self.assertTrue(payload["commandId"])
+
+        res_decline, rpc_mock = asyncio.run(_run("deny"))
+        self.assertEqual(res_decline["decision"], "decline")
+        self.assertEqual(rpc_mock.await_args.args[1]["decision"], "decline")
+
+        res_session, rpc_mock = asyncio.run(_run("acceptForSession"))
+        self.assertEqual(res_session["decision"], "acceptForSession")
+        self.assertEqual(rpc_mock.await_args.args[1]["decision"], "acceptForSession")
+
+        with self.assertRaises(core.T3LocalError) as ctx:
+            core._normalize_approval_decision("maybe")
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertEqual(ctx.exception.code, "unsupported_approval_decision")
+
+        with self.assertRaises(core.T3LocalError) as ctx:
+            asyncio.run(core.respond_thread_approval_async("", "rr-1", "approve"))
+        self.assertEqual(ctx.exception.code, "thread_id_required")
+        with self.assertRaises(core.T3LocalError) as ctx:
+            asyncio.run(core.respond_thread_approval_async("t1", "", "approve"))
+        self.assertEqual(ctx.exception.code, "request_id_required")
+
+    def test_list_pending_approvals_fails_soft_and_reads_snapshots(self):
+        with mock.patch.object(
+            core,
+            "_ws_rpc_first_value_async",
+            new=mock.AsyncMock(side_effect=RuntimeError("t3 unavailable")),
+        ):
+            self.assertEqual(asyncio.run(core.list_pending_approvals_async()), {})
+            self.assertEqual(asyncio.run(core.list_pending_approvals_async("t1")), {})
+
+        shell_value = {
+            "kind": "snapshot",
+            "snapshot": {
+                "threads": [
+                    {
+                        "id": "t1",
+                        "title": "Fix bug",
+                        "pendingRuntimeRequest": {"id": "rr-1", "kind": "command", "createdAt": "2026-12-23T08:24:37Z"},
+                    },
+                    {
+                        "id": "t2",
+                        "title": "Input thread",
+                        "pendingRuntimeRequest": {"id": "rr-2", "kind": "user_input", "createdAt": "2026-12-23T08:25:00Z"},
+                    },
+                ]
+            },
+        }
+        thread_value = {
+            "kind": "snapshot",
+            "projection": {
+                "thread": {"id": "t1", "title": "Fix bug"},
+                "runtimeRequests": [
+                    {"id": "rr-1", "kind": "command", "status": "pending", "createdAt": "2026-12-23T08:24:37Z"}
+                ],
+                "turnItems": [
+                    {
+                        "type": "approval_request",
+                        "requestId": "rr-1",
+                        "requestKind": "command",
+                        "prompt": "ls -la",
+                        "status": "waiting",
+                    }
+                ],
+            },
+        }
+
+        async def fake_ws(tag, payload=None, *, timeout=8.0):
+            if tag == "orchestration.subscribeShell":
+                return shell_value
+            if tag == "orchestration.subscribeThread":
+                return thread_value
+            raise AssertionError(tag)
+
+        with mock.patch.object(core, "_ws_rpc_first_value_async", side_effect=fake_ws):
+            result = asyncio.run(core.list_pending_approvals_async())
+        self.assertIn("t1", result)
+        self.assertNotIn("t2", result)
+        self.assertEqual(result["t1"][0]["requestId"], "rr-1")
+        self.assertEqual(result["t1"][0]["command"], "ls -la")
+
+
+class WebSocketRpcTokenTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name) / "profiles" / "agentK"
+        self.home.mkdir(parents=True)
+        self.tokens = [core.set_profile_home(self.home)]
+
+    def tearDown(self):
+        for tok in reversed(self.tokens):
+            core.reset_profile_home(tok)
+        self.tmp.cleanup()
+
+    def test_rpc_token_issued_with_non_mcp_subject_and_used_for_ws(self):
+        import types
+
+        issued_calls = []
+
+        def fake_run(args, timeout=10.0):
+            issued_calls.append(list(args))
+            class P:
+                returncode = 0
+                stderr = ""
+                if args[:3] == ["auth", "session", "list"]:
+                    stdout = "[]"
+                else:
+                    stdout = json.dumps({
+                        "sessionId": "sid-rpc",
+                        "token": "rpc-token-value",
+                        "scopes": ["orchestration:read", "orchestration:operate"],
+                        "subject": core.AUTO_RPC_TOKEN_SUBJECT,
+                        "expiresAt": "2099-01-01T00:00:00Z",
+                    })
+            return P()
+
+        with mock.patch.object(core, "find_t3_cli", return_value="t3"), \
+             mock.patch.object(core, "_run_t3_cli", side_effect=fake_run):
+            tok = core.ensure_rpc_token()
+        self.assertEqual(tok["access_token"], "rpc-token-value")
+        self.assertEqual(tok["subject"], core.AUTO_RPC_TOKEN_SUBJECT)
+        issue_args = next(a for a in issued_calls if a[:3] == ["auth", "session", "issue"])
+        self.assertIn(core.AUTO_RPC_TOKEN_SUBJECT, issue_args)
+        self.assertIn("orchestration:operate", issue_args)
+        self.assertNotIn("mcp-client", issue_args)
+        self.assertTrue(core.rpc_token_file().exists())
+        self.assertFalse(core.auto_token_file().exists())
+
+        captured = {}
+
+        class FakeWS:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def send(self, frame):
+                captured["frame"] = json.loads(frame)
+                self._rid = captured["frame"]["id"]
+
+            async def recv(self):
+                return json.dumps({
+                    "requestId": self._rid,
+                    "_tag": "Exit",
+                    "exit": {"_tag": "Success", "value": {"ok": True}},
+                })
+
+        class FakeConn:
+            def __init__(self, url, **kwargs):
+                captured["url"] = url
+                captured["headers"] = kwargs.get("additional_headers") or {}
+
+            async def __aenter__(self):
+                return FakeWS()
+
+            async def __aexit__(self, *a):
+                return False
+
+        fake_mod = types.ModuleType("websockets")
+        fake_mod.connect = lambda url, **kwargs: FakeConn(url, **kwargs)
+        with mock.patch.dict(sys.modules, {"websockets": fake_mod}), \
+             mock.patch.object(core, "ensure_rpc_token", return_value={"access_token": "rpc-token-value"}) as rpc_mock, \
+             mock.patch.object(core, "ensure_token", side_effect=AssertionError("MCP token must not be used for WS")):
+            result = asyncio.run(core.call_ws_rpc_async("orchestration.dispatchCommand", {"type": "x"}))
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(rpc_mock.call_count, 1)
+        self.assertEqual(captured["headers"].get("Authorization"), "Bearer rpc-token-value")
+        self.assertIn("/ws?orchestrationProtocol=2", captured["url"])
+
+    def test_runtime_escalation_error_is_clean_english_and_structured(self):
+        exc = core.T3LocalError(
+            502,
+            "Local T3 tool execution returned an error: runtime_mode_escalation_denied: "
+            "Child runtime mode full-access is broader than parent mode approval-required.",
+            code="t3_tool_error",
+        )
+        translated = core.runtime_escalation_error(exc, "full-access")
+        self.assertIsNotNone(translated)
+        self.assertEqual(translated.status_code, 403)
+        self.assertEqual(translated.code, "runtime_mode_escalation_denied")
+        self.assertIn("full-access", translated.detail)
+        self.assertIn("approval-required", translated.detail)
+        self.assertEqual(translated.extra.get("code"), "runtime_mode_escalation_denied")
+        self.assertIsNone(core.runtime_escalation_error(core.T3LocalError(502, "other error"), "full-access"))
 
 
 if __name__ == "__main__":

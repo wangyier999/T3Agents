@@ -16,7 +16,7 @@ const factory = new Function(`${pure}; return {
   normalizePath, isSameProjectPath, isSubagentChildThread, isThreadBound, classifyThreadView,
   mergeActivityEntries, diffModelSignature, reconcileSelection, buildDistillPrompt,
   buildApplyProposalPrompt, buildOrchestrationRewrite, pickDefaultModelId, timeAgo, statusLabel,
-  groupThreadsByProjectOrSession, buildThreeLevelGroups
+  groupThreadsByProjectOrSession, buildThreeLevelGroups, pendingApprovalCountOf
 }`)
 const api = factory()
 
@@ -24,7 +24,7 @@ const api = factory()
 const enKeys = Object.keys(api.EN_MESSAGES).sort()
 const zhKeys = Object.keys(api.ZH_MESSAGES).sort()
 assert.deepEqual(zhKeys, enKeys, 'EN and ZH message keys must match')
-assert.equal(enKeys.length, 236, 'expected 236 message keys')
+assert.equal(enKeys.length, 245, 'expected 245 message keys')
 assert.equal(api.translateForLocale('en', 'panel.tab_current'), 'Current session')
 assert.equal(api.translateForLocale('zh', 'panel.tab_current'), '当前会话')
 assert.equal(api.translateForLocale('zh-CN', 'panel.tab_current'), '当前会话')
@@ -79,7 +79,27 @@ assert.equal(src.includes('ProfileControls'), false, 'ProfileControls removed fr
 assert.equal(src.includes("t('console.disable_profile')"), false, 'disable-for-agent button not rendered')
 assert.equal(src.includes("t('console.allow_full_access_off')"), false, 'allow-full-access button not rendered')
 assert.equal(src.includes('confirmFullAccess'), false, 'launch form no longer blocks on confirmFullAccess')
-assert.ok(src.includes("defaultRuntimeMode: 'full-access'"), 'store default runtime mode is full-access')
+assert.equal(api.translateForLocale('en', 'approval.pending_badge'), 'Pending approval')
+assert.equal(api.translateForLocale('zh', 'approval.pending_badge'), '待审批')
+assert.equal(api.translateForLocale('en', 'approval.pending_tooltip', 2), '2 sub-agent approval(s) waiting')
+assert.equal(api.translateForLocale('zh', 'approval.pending_tooltip', 2), '有 2 项子 Agent 操作待审批')
+assert.equal(api.translateForLocale('en', 'approval.approve'), 'Approve')
+assert.equal(api.translateForLocale('zh', 'approval.decline'), '拒绝')
+assert.equal(api.translateForLocale('en', 'approval.notify_body', 'pi', 'run ls'), '@t3:pi: run ls')
+assert.equal(api.translateForLocale('zh', 'approval.notify_body', 'pi', 'run ls'), '@t3:pi：run ls')
+assert.equal(api.pendingApprovalCountOf({ pendingApprovalCount: 2 }), 2)
+assert.equal(api.pendingApprovalCountOf({ pendingApprovals: [{ requestId: 'r1' }] }), 1)
+assert.equal(api.pendingApprovalCountOf({ waitingForApproval: true }), 1)
+assert.equal(api.pendingApprovalCountOf({}), 0)
+assert.ok(src.includes("t('approval.pending_badge')"), 'approval badge wired in UI')
+assert.ok(src.includes("t('approval.approve')") && src.includes("t('approval.decline')"), 'inline approve/deny buttons wired')
+assert.ok(src.includes("'/thread/approval/respond'"), 'approval respond endpoint wired')
+assert.ok(src.includes('pendingApprovalCountOf'), 'pending approval count helper used')
+assert.ok(src.includes("defaultRuntimeMode: 'approval-required'"), 'store default runtime mode is approval-required')
+// CLI scan is read-only first, then asks a native confirm before enabling pending + disabled CLIs
+assert.ok(src.includes('JSON.stringify({ apply: false })'), 'scanProviders performs a read-only scan first')
+assert.ok(src.includes("t('cli.enable_confirm', toEnable.join(', '))"), 'scan prompts native confirm before enabling CLIs')
+assert.ok(src.includes('applyPendingClis(toEnable, { enableDisabled: true })'), 'confirmed scan enables pending and disabled CLIs')
 
 // no CJK outside ZH_MESSAGES bundle
 const zhStart = src.indexOf('const ZH_MESSAGES = {')
@@ -157,7 +177,7 @@ const recDefault = api.reconcileSelection(
   { providerId: 'pi' },
   [{ instanceId: 'pi', models: [{ id: 'm1' }], runtimeModes: ['approval-required', 'full-access'] }],
 )
-assert.equal(recDefault.runtimeMode, 'full-access')
+assert.equal(recDefault.runtimeMode, 'approval-required')
 const recFallback = api.reconcileSelection(
   { providerId: 'pi' },
   [{ instanceId: 'pi', models: [{ id: 'm1' }], runtimeModes: ['auto-accept-edits'] }],

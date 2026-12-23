@@ -123,6 +123,10 @@ def auto_token_file(home: str | Path | None = None) -> Path:
     return registry_dir(home) / "mcp-token.json"
 
 
+def rpc_token_file(home: str | Path | None = None) -> Path:
+    return registry_dir(home) / "rpc-token.json"
+
+
 def profile_file(home: str | Path | None = None) -> Path:
     return registry_dir(home) / "profile.json"
 
@@ -142,6 +146,14 @@ AUTO_TOKEN_SCOPES = (
     "providers:manage",
     "source-control:write",
 )
+# Local T3 rejects MCP-client-subject sessions (`mcp-client`) on non-/mcp routes such as
+# the `/ws` orchestration WebSocket (HTTP 401). WebSocket RPC therefore uses a separate
+# non-MCP session token with a distinct subject and label.
+AUTO_RPC_TOKEN_SUBJECT = "hermes-t3agents-rpc"
+AUTO_RPC_TOKEN_SCOPES = (
+    "orchestration:read",
+    "orchestration:operate",
+)
 _TOKEN_LOCKS: dict[str, threading.Lock] = {}
 _TOKEN_LOCKS_GUARD = threading.Lock()
 
@@ -153,10 +165,10 @@ CLIENT_NAME = "hermes-t3agents"
 DEFAULT_TTL_DAYS = 14
 DEFAULT_PROVIDER_ID = "pi"
 DEFAULT_MODEL_ID = "magpie/group/deepseek-v4.1-flash"
-DEFAULT_RUNTIME_MODE = "full-access"
+DEFAULT_RUNTIME_MODE = "approval-required"
 PROFILE_RUNTIME_MODES = ("full-access", "auto-accept-edits", "approval-required")
 PROFILE_SETTINGS_SCHEMA = 2
-SAFE_RUNTIME_MODE_PREFERENCE = ("full-access", "approval-required", "auto-accept-edits", "ask", "default")
+SAFE_RUNTIME_MODE_PREFERENCE = ("approval-required", "auto-accept-edits", "full-access", "ask", "default")
 ELEVATED_RUNTIME_MODES = frozenset({"full-access", "unrestricted", "yolo", "full_access"})
 
 
@@ -180,8 +192,19 @@ class T3LocalError(Exception):
             self.extra["code"] = code
 
 
-def validate_loopback_url(raw: str, *, name: str, allow_path: bool = True) -> str:
-    """Validate and normalize an endpoint URL; only loopback http(s) endpoints are accepted."""
+def validate_loopback_url(
+    raw: str,
+    *,
+    name: str,
+    allow_path: bool = True,
+    allow_fragment: bool = False,
+) -> str:
+    """Validate and normalize an endpoint URL; only loopback http(s) endpoints are accepted.
+
+    Query strings are never accepted. URL fragments are rejected unless ``allow_fragment=True``
+    (used for the local browser pairing link ``#token=...``), in which case the fragment must be
+    a single safe ``token=<value>`` pair without whitespace or control characters.
+    """
     value = str(raw or "").strip()
     if not value:
         raise T3LocalError(400, f"Invalid {name}: empty URL", code="invalid_endpoint")
@@ -203,12 +226,38 @@ def validate_loopback_url(raw: str, *, name: str, allow_path: bool = True) -> st
             f"Invalid {name}: credentials in URLs are not allowed",
             code="invalid_endpoint",
         )
-    if parts.query or parts.fragment:
+    if parts.query:
         raise T3LocalError(
             400,
-            f"Invalid {name}: query strings and fragments are not allowed",
+            f"Invalid {name}: query strings are not allowed",
             code="invalid_endpoint",
         )
+    fragment = parts.fragment or ""
+    if fragment:
+        if not allow_fragment:
+            raise T3LocalError(
+                400,
+                f"Invalid {name}: URL fragments are not allowed",
+                code="invalid_endpoint",
+            )
+        if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in fragment):
+            raise T3LocalError(
+                400,
+                f"Invalid {name}: URL fragment contains unsafe characters",
+                code="invalid_endpoint",
+            )
+        if not fragment.startswith("token=") or len(fragment) <= len("token="):
+            raise T3LocalError(
+                400,
+                f"Invalid {name}: URL fragment must be a token=... value",
+                code="invalid_endpoint",
+            )
+        if "&" in fragment or "#" in fragment:
+            raise T3LocalError(
+                400,
+                f"Invalid {name}: URL fragment must contain a single token value",
+                code="invalid_endpoint",
+            )
     host = (parts.hostname or "").strip().lower()
     if not host:
         raise T3LocalError(400, f"Invalid {name}: missing host", code="invalid_endpoint")
@@ -233,7 +282,8 @@ def validate_loopback_url(raw: str, *, name: str, allow_path: bool = True) -> st
         path = ""
     if len(path) > 1:
         path = path.rstrip("/")
-    return f"{scheme}://{netloc}{path}"
+    suffix = f"#{fragment}" if fragment else ""
+    return f"{scheme}://{netloc}{path}{suffix}"
 
 
 def _resolve_env_endpoint(label: str, names: tuple[str, ...], default: str) -> tuple[str, str | None]:
@@ -305,6 +355,10 @@ def _auto_token_label(home: str | Path | None = None) -> str:
     if profile_label(home) == "default":
         return AUTO_TOKEN_LABEL_BASE
     return f"{AUTO_TOKEN_LABEL_BASE}-{profile_key(home)}"
+
+
+def _rpc_token_label(home: str | Path | None = None) -> str:
+    return f"{_auto_token_label(home)}-rpc"
 
 
 def _now_iso() -> str:
@@ -429,7 +483,10 @@ def _token_lock() -> threading.Lock:
 
 
 def _save_auto_token(payload: dict[str, Any]) -> None:
-    path = auto_token_file()
+    _save_token_file(auto_token_file(), payload)
+
+
+def _save_token_file(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -440,10 +497,8 @@ def _save_auto_token(payload: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
-def _revoke_stale_auto_tokens() -> int:
-    """Best-effort revoke previous plugin-managed bearer sessions for this profile label only."""
+def _revoke_tokens_by_label(label: str) -> int:
     revoked = 0
-    label = _auto_token_label()
     try:
         proc = _run_t3_cli(["auth", "session", "list", "--json"], timeout=8.0)
         if proc.returncode != 0:
@@ -473,8 +528,24 @@ def _revoke_stale_auto_tokens() -> int:
     return revoked
 
 
-def _issue_auto_token() -> dict[str, Any]:
-    """Mint a 30-day scoped bearer access token via the local ``t3`` CLI for this profile."""
+def _revoke_stale_auto_tokens() -> int:
+    """Best-effort revoke previous plugin-managed bearer sessions for this profile label only."""
+    return _revoke_tokens_by_label(_auto_token_label())
+
+
+def _revoke_stale_rpc_tokens() -> int:
+    """Best-effort revoke previous plugin-managed WebSocket RPC sessions for this profile only."""
+    return _revoke_tokens_by_label(_rpc_token_label())
+
+
+def _issue_scoped_local_token(
+    *,
+    label: str,
+    subject: str,
+    scopes: tuple[str, ...],
+    token_path: Path,
+    revoke_stale,
+) -> dict[str, Any]:
     cli = find_t3_cli()
     if not cli:
         raise T3LocalError(
@@ -482,8 +553,7 @@ def _issue_auto_token() -> dict[str, Any]:
             "Local t3 CLI not found. Install T3 Code CLI (https://t3.codes) or set T3AGENTS_TOKEN.",
             code="t3_cli_missing",
         )
-    label = _auto_token_label()
-    _revoke_stale_auto_tokens()
+    revoke_stale()
     args = [
         "auth",
         "session",
@@ -493,10 +563,10 @@ def _issue_auto_token() -> dict[str, Any]:
         "--label",
         label,
         "--subject",
-        AUTO_TOKEN_SUBJECT,
+        subject,
         "--json",
     ]
-    for scope in AUTO_TOKEN_SCOPES:
+    for scope in scopes:
         args.extend(["--scope", scope])
     try:
         proc = _run_t3_cli(args, timeout=12.0)
@@ -520,13 +590,13 @@ def _issue_auto_token() -> dict[str, Any]:
         raise T3LocalError(502, "t3 auth session issue did not return a token.", code="token_issue_empty")
     exp_iso = issued.get("expiresAt")
     exp_ts = _parse_iso_ts(exp_iso) if isinstance(exp_iso, str) else None
-    scopes = issued.get("scopes") if isinstance(issued.get("scopes"), list) else list(AUTO_TOKEN_SCOPES)
+    issued_scopes = issued.get("scopes") if isinstance(issued.get("scopes"), list) else list(scopes)
     record = {
         "access_token": tok,
         "token_type": "Bearer",
         "session_id": issued.get("sessionId"),
-        "subject": issued.get("subject") or AUTO_TOKEN_SUBJECT,
-        "scope": " ".join(str(s) for s in scopes),
+        "subject": issued.get("subject") or subject,
+        "scope": " ".join(str(s) for s in issued_scopes),
         "issued_at": issued.get("issuedAt") or _now_iso(),
         "expires_at": exp_ts,
         "expiresAt": exp_iso,
@@ -534,11 +604,66 @@ def _issue_auto_token() -> dict[str, Any]:
         "source": "auto",
     }
     try:
-        _save_auto_token(record)
+        _save_token_file(token_path, record)
     except OSError:
         pass
     invalidate_browser_pairing_cache()
     return record
+
+
+def _issue_auto_token() -> dict[str, Any]:
+    """Mint a 30-day scoped bearer access token via the local ``t3`` CLI for this profile."""
+    return _issue_scoped_local_token(
+        label=_auto_token_label(),
+        subject=AUTO_TOKEN_SUBJECT,
+        scopes=AUTO_TOKEN_SCOPES,
+        token_path=auto_token_file(),
+        revoke_stale=_revoke_stale_auto_tokens,
+    )
+
+
+def _issue_rpc_token() -> dict[str, Any]:
+    """Mint a 30-day non-MCP bearer token accepted by local T3's WebSocket RPC route."""
+    return _issue_scoped_local_token(
+        label=_rpc_token_label(),
+        subject=AUTO_RPC_TOKEN_SUBJECT,
+        scopes=AUTO_RPC_TOKEN_SCOPES,
+        token_path=rpc_token_file(),
+        revoke_stale=_revoke_stale_rpc_tokens,
+    )
+
+
+def ensure_rpc_token(force_refresh: bool = False, *, allow_issue: bool = True) -> dict[str, Any]:
+    """Return a valid local T3 bearer token accepted on the ``/ws`` orchestration route.
+
+    Local T3 only accepts MCP-client sessions on ``/mcp``; WebSocket RPC needs a normal
+    bearer session token (no ``mcp-client`` subject). This is issued separately from the
+    MCP token via ``t3 auth session issue``.
+    """
+    with _token_lock():
+        fallback_soon: dict[str, Any] | None = None
+        if not force_refresh:
+            rpc_tok = _read_token_file(rpc_token_file(), "auto-rpc", check_expiry=True)
+            if rpc_tok is not None:
+                if not _is_token_expiring_soon(rpc_tok):
+                    return rpc_tok
+                fallback_soon = rpc_tok
+        if allow_issue and find_t3_cli():
+            try:
+                return _issue_rpc_token()
+            except T3LocalError:
+                if fallback_soon is not None:
+                    return fallback_soon
+                raise
+        if fallback_soon is not None:
+            return fallback_soon
+        if find_t3_cli():
+            raise T3LocalError(
+                401,
+                "No local T3 RPC token yet. Retry the request.",
+                code="rpc_token_missing",
+            )
+        return ensure_token(force_refresh=force_refresh, allow_issue=allow_issue)
 
 
 def ensure_token(force_refresh: bool = False, *, allow_issue: bool = True) -> dict[str, Any]:
@@ -1087,7 +1212,7 @@ async def call_ws_rpc_async(
 
     last_exc: Exception | None = None
     for attempt in range(2):
-        tok_info = await asyncio.to_thread(ensure_token, attempt > 0)
+        tok_info = await asyncio.to_thread(ensure_rpc_token, attempt > 0)
         tok = tok_info["access_token"]
         try:
             async with websockets.connect(
@@ -1203,6 +1328,364 @@ def set_thread_runtime_mode(
 
 
 # ---------------------------------------------------------------------------
+# Pending approval helpers (Issue #17)
+# ---------------------------------------------------------------------------
+
+APPROVAL_DECISIONS = ("accept", "acceptForSession", "acceptAlways", "decline", "cancel")
+_NON_APPROVAL_RUNTIME_KINDS = frozenset({"user_input", "auth_refresh", "dynamic_tool_call"})
+_APPROVAL_DECISION_ALIASES = {
+    "approve": "accept",
+    "approved": "accept",
+    "allow": "accept",
+    "accept": "accept",
+    "acceptforsession": "acceptForSession",
+    "accept_for_session": "acceptForSession",
+    "accept-session": "acceptForSession",
+    "session": "acceptForSession",
+    "acceptalways": "acceptAlways",
+    "accept_always": "acceptAlways",
+    "accept-always": "acceptAlways",
+    "always": "acceptAlways",
+    "decline": "decline",
+    "declined": "decline",
+    "deny": "decline",
+    "denied": "decline",
+    "reject": "decline",
+    "cancel": "cancel",
+    "dismiss": "cancel",
+}
+
+
+async def _ws_rpc_first_value_async(
+    tag: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    timeout: float = 8.0,
+) -> Any:
+    """Read the first streamed value from a local T3 WebSocket RPC (e.g. subscribeShell)."""
+    try:
+        import websockets  # type: ignore
+    except Exception as exc:
+        raise T3LocalError(
+            501,
+            f"WebSocket client library is unavailable: {exc}",
+            code="ws_unavailable",
+        ) from exc
+
+    url = ws_base_url()
+    req_id = f"t3a-{uuid.uuid4().hex[:12]}"
+    frame = json.dumps({
+        "_tag": "Request",
+        "id": req_id,
+        "tag": tag,
+        "payload": payload if payload is not None else {},
+        "headers": [],
+    })
+
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        tok_info = await asyncio.to_thread(ensure_rpc_token, attempt > 0)
+        tok = tok_info["access_token"]
+        try:
+            async with websockets.connect(
+                url,
+                additional_headers={"Authorization": f"Bearer {tok}"},
+                open_timeout=min(timeout, 5.0),
+                close_timeout=2.0,
+            ) as ws:
+                await ws.send(frame)
+                deadline = time.monotonic() + timeout
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise T3LocalError(504, f"Local T3 WS RPC '{tag}' timed out.", code="t3_ws_timeout")
+                    raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
+                    if isinstance(raw, bytes):
+                        raw = raw.decode("utf-8", errors="replace")
+                    try:
+                        msg = json.loads(raw)
+                    except Exception:
+                        continue
+                    if not isinstance(msg, dict):
+                        continue
+                    if str(msg.get("requestId") or "") != req_id:
+                        continue
+                    if msg.get("_tag") == "Chunk":
+                        values = msg.get("values")
+                        if isinstance(values, list) and values:
+                            return values[0]
+                        return None
+                    if msg.get("_tag") == "Exit":
+                        exit_obj = msg.get("exit") or {}
+                        if exit_obj.get("_tag") == "Success":
+                            return exit_obj.get("value")
+                        cause = exit_obj.get("cause") or exit_obj
+                        raise T3LocalError(
+                            502,
+                            f"Local T3 WS RPC '{tag}' failed: {str(cause)[:240]}",
+                            code="t3_ws_rpc_error",
+                        )
+        except T3LocalError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            if status == 401 and attempt == 0 and find_t3_cli():
+                continue
+            raise T3LocalError(
+                502,
+                f"Local T3 WS RPC '{tag}' failed: {exc}",
+                code="t3_ws_error",
+            ) from exc
+    raise T3LocalError(502, f"Local T3 WS RPC '{tag}' failed: {last_exc}", code="t3_ws_error")
+
+
+def _normalize_approval_decision(decision: str | None) -> str:
+    """Map UI/API decision words onto T3's runtime-request.respond wire values."""
+    raw = str(decision or "").strip()
+    if not raw:
+        raise T3LocalError(400, "decision is required.", code="decision_required")
+    if raw in APPROVAL_DECISIONS:
+        return raw
+    mapped = _APPROVAL_DECISION_ALIASES.get(raw.lower().replace(" ", ""))
+    if mapped:
+        return mapped
+    raise T3LocalError(
+        400,
+        f"Unsupported approval decision '{raw}'. Supported: approve, decline, accept, acceptForSession, acceptAlways, cancel.",
+        code="unsupported_approval_decision",
+        extra={"supported": list(APPROVAL_DECISIONS)},
+    )
+
+
+def _approval_summary(kind: str, prompt: str, reason: str) -> str:
+    raw = str(prompt or reason or "").strip()
+    first = raw.splitlines()[0].strip() if raw else ""
+    if first:
+        return first[:160]
+    return f"{kind or 'approval'} approval requested"
+
+
+def _approval_entry(
+    thread_id: str,
+    request_id: str,
+    kind: str,
+    *,
+    title: str = "",
+    prompt: str = "",
+    reason: str = "",
+    created_at: str = "",
+) -> dict[str, Any]:
+    norm_kind = str(kind or "approval").strip() or "approval"
+    command = str(prompt or "").strip() or norm_kind
+    return {
+        "requestId": str(request_id),
+        "threadId": str(thread_id),
+        "kind": norm_kind,
+        "title": str(title or norm_kind),
+        "command": command,
+        "summary": _approval_summary(norm_kind, prompt, reason),
+        "detail": str(reason or prompt or norm_kind).strip(),
+        "createdAt": str(created_at or ""),
+    }
+
+
+def _approval_from_pending_runtime_request(
+    thread_id: str,
+    pending_runtime_request: dict[str, Any] | None,
+    *,
+    title: str = "",
+) -> dict[str, Any] | None:
+    if not isinstance(pending_runtime_request, dict):
+        return None
+    kind = str(pending_runtime_request.get("kind") or "").strip()
+    if kind in _NON_APPROVAL_RUNTIME_KINDS:
+        return None
+    rid = str(pending_runtime_request.get("id") or pending_runtime_request.get("requestId") or "").strip()
+    if not rid:
+        return None
+    return _approval_entry(
+        thread_id,
+        rid,
+        kind,
+        title=title,
+        created_at=str(pending_runtime_request.get("createdAt") or ""),
+    )
+
+
+def _pending_approvals_from_projection(
+    thread_id: str,
+    projection: dict[str, Any] | None,
+    *,
+    title: str = "",
+    pending_runtime_request: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Normalize pending approval requests from a T3 thread projection."""
+    proj = projection if isinstance(projection, dict) else {}
+    thread_obj = proj.get("thread") if isinstance(proj.get("thread"), dict) else {}
+    thread_title = str(title or thread_obj.get("title") or "")
+    turn_items = proj.get("turnItems") if isinstance(proj.get("turnItems"), list) else []
+    approval_items: dict[str, dict[str, Any]] = {}
+    for item in turn_items:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") != "approval_request":
+            continue
+        rid = str(item.get("requestId") or "").strip()
+        if rid:
+            approval_items[rid] = item
+
+    runtime_requests = proj.get("runtimeRequests") if isinstance(proj.get("runtimeRequests"), list) else []
+    entries: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for rr in runtime_requests:
+        if not isinstance(rr, dict):
+            continue
+        status = str(rr.get("status") or "pending").strip().lower()
+        if status != "pending":
+            continue
+        kind = str(rr.get("kind") or "").strip()
+        if kind in _NON_APPROVAL_RUNTIME_KINDS:
+            continue
+        rid = str(rr.get("id") or rr.get("requestId") or "").strip()
+        if not rid or rid in seen:
+            continue
+        item = approval_items.get(rid) or {}
+        prompt = str(item.get("prompt") or "")
+        reason = str(item.get("reason") or "")
+        req_kind = str(item.get("requestKind") or kind or "approval").strip()
+        entries.append(_approval_entry(
+            thread_id,
+            rid,
+            req_kind,
+            title=thread_title,
+            prompt=prompt,
+            reason=reason,
+            created_at=str(rr.get("createdAt") or item.get("startedAt") or item.get("createdAt") or ""),
+        ))
+        seen.add(rid)
+
+    if not entries and pending_runtime_request:
+        fallback = _approval_from_pending_runtime_request(thread_id, pending_runtime_request, title=thread_title)
+        if fallback:
+            entries.append(fallback)
+    return entries
+
+
+async def list_pending_approvals_async(
+    thread_id: str | None = None,
+    *,
+    timeout: float = 8.0,
+) -> dict[str, list[dict[str, Any]]]:
+    """Return pending T3 approvals keyed by threadId; fails soft to {} when unavailable."""
+    try:
+        if thread_id:
+            tid = str(thread_id).strip()
+            if not tid:
+                return {}
+            try:
+                value = await _ws_rpc_first_value_async(
+                    "orchestration.subscribeThread",
+                    {"threadId": tid},
+                    timeout=timeout,
+                )
+            except Exception:
+                return {}
+            proj = value.get("projection") if isinstance(value, dict) else None
+            items = _pending_approvals_from_projection(tid, proj or {}, title="")
+            return {tid: items} if items else {}
+
+        try:
+            value = await _ws_rpc_first_value_async(
+                "orchestration.subscribeShell",
+                {"httpSnapshotFallback": True, "requestCompletionMarker": True},
+                timeout=timeout,
+            )
+        except Exception:
+            return {}
+        snapshot = value.get("snapshot") if isinstance(value, dict) and isinstance(value.get("snapshot"), dict) else value
+        if not isinstance(snapshot, dict):
+            return {}
+        threads = snapshot.get("threads") if isinstance(snapshot.get("threads"), list) else []
+        candidates: list[tuple[str, str, dict[str, Any]]] = []
+        for thread in threads:
+            if not isinstance(thread, dict):
+                continue
+            tid = str(thread.get("id") or thread.get("threadId") or "").strip()
+            pr = thread.get("pendingRuntimeRequest")
+            if not tid or not isinstance(pr, dict):
+                continue
+            kind = str(pr.get("kind") or "").strip()
+            if kind in _NON_APPROVAL_RUNTIME_KINDS:
+                continue
+            candidates.append((tid, str(thread.get("title") or ""), pr))
+        if not candidates:
+            return {}
+
+        semaphore = asyncio.Semaphore(4)
+
+        async def _collect(tid: str, title: str, pr: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+            async with semaphore:
+                try:
+                    thread_value = await _ws_rpc_first_value_async(
+                        "orchestration.subscribeThread",
+                        {"threadId": tid},
+                        timeout=timeout,
+                    )
+                    proj = thread_value.get("projection") if isinstance(thread_value, dict) else None
+                    items = _pending_approvals_from_projection(
+                        tid,
+                        proj or {},
+                        title=title,
+                        pending_runtime_request=pr,
+                    )
+                except Exception:
+                    items = []
+                if not items:
+                    fallback = _approval_from_pending_runtime_request(tid, pr, title=title)
+                    items = [fallback] if fallback else []
+                return tid, items
+
+        results = await asyncio.gather(*[_collect(tid, title, pr) for tid, title, pr in candidates])
+        out: dict[str, list[dict[str, Any]]] = {}
+        for tid, items in results:
+            if items:
+                out[tid] = items
+        return out
+    except Exception:
+        return {}
+
+
+async def respond_thread_approval_async(
+    thread_id: str,
+    request_id: str,
+    decision: str,
+    *,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Respond to a pending T3 approval via orchestration.dispatchCommand runtime-request.respond."""
+    tid = str(thread_id or "").strip()
+    rid = str(request_id or "").strip()
+    if not tid:
+        raise T3LocalError(400, "threadId is required.", code="thread_id_required")
+    if not rid:
+        raise T3LocalError(400, "requestId is required.", code="request_id_required")
+    wire_decision = _normalize_approval_decision(decision)
+    res = await call_ws_rpc_async(
+        "orchestration.dispatchCommand",
+        {
+            "type": "runtime-request.respond",
+            "commandId": str(uuid.uuid4()),
+            "threadId": tid,
+            "requestId": rid,
+            "decision": wire_decision,
+        },
+        timeout=timeout,
+    )
+    return {"threadId": tid, "requestId": rid, "decision": wire_decision, "result": res}
+
+
+# ---------------------------------------------------------------------------
 # Provider / Model Selection Helpers
 # ---------------------------------------------------------------------------
 
@@ -1252,7 +1735,16 @@ THINKING_OPTION_IDS = (
     "thought_level",
 )
 
-THINKING_LABELS = {"thinking": "思考等级", "effort": "推理强度", "thought_level": "思考等级"}
+THINKING_LABELS = {
+    "thinking": "Thinking level",
+    "effort": "Reasoning effort",
+    "thought_level": "Thinking level",
+    "thoughtLevel": "Thinking level",
+    "thinkingLevel": "Thinking level",
+    "thinking_level": "Thinking level",
+    "reasoningEffort": "Reasoning effort",
+    "reasoning_effort": "Reasoning effort",
+}
 
 THINKING_SYNONYMS = {
     "none": "off",
@@ -1453,7 +1945,7 @@ def resolve_thinking(model: dict[str, Any] | None, requested: str | None) -> dic
     if opt is None:
         notice = None
         if req:
-            notice = f"模型不支持思考等级设置，已忽略 '{req}'"
+            notice = f"Thinking level is not supported by this model; ignored '{req}'"
         return {
             "supported": False,
             "optionId": None,
@@ -1513,9 +2005,9 @@ def resolve_thinking(model: dict[str, Any] | None, requested: str | None) -> dic
 
     allowed = ", ".join(values)
     if default is not None:
-        notice = f"模型不支持思考等级 '{req}'（可选: {allowed}），已回退为默认 '{default}'"
+        notice = f"Thinking level '{req}' is not supported by this model (allowed: {allowed}); using default '{default}'"
     else:
-        notice = f"模型不支持思考等级 '{req}'（可选: {allowed}），未设置显式思考等级"
+        notice = f"Thinking level '{req}' is not supported by this model (allowed: {allowed}); no explicit thinking level set"
     return {
         "supported": True,
         "optionId": option_id,
@@ -2000,14 +2492,18 @@ def discover_and_sync_local_clis(
         detected = scan_installed_clis()
         installed_drivers = [driver for driver, info in detected.items() if info.get("installed")]
         pending, details, settings_exists, settings_valid = _compute_pending_enable(settings_path, detected)
+        settings_data = _read_t3_settings(settings_path)
+        disabled_set = _disabled_provider_drivers(settings_data)
+        disabled_installed = sorted(driver for driver in installed_drivers if driver in disabled_set)
 
         result: dict[str, Any] = {
             "detected": detected,
             "newlyEnabled": [],
             "pendingEnable": pending,
             "pendingEnableDetails": details,
+            "disabledInstalled": disabled_installed,
             "settingsUpdated": False,
-            "wouldUpdateSettings": bool(pending and settings_exists and settings_valid),
+            "wouldUpdateSettings": bool((pending or disabled_installed) and settings_exists and settings_valid),
             "settingsPath": settings_path_str,
             "settingsExists": settings_exists,
             "settingsValid": settings_valid,
@@ -2242,7 +2738,6 @@ def get_profile_settings(home: str | Path | None = None) -> dict[str, Any]:
     except (OSError, json.JSONDecodeError, ValueError):
         data = None
     if isinstance(data, dict):
-        legacy = "schemaVersion" not in data or data.get("schemaVersion") != PROFILE_SETTINGS_SCHEMA
         for key in ("enabled", "allowFullAccess"):
             if isinstance(data.get(key), bool):
                 out[key] = data[key]
@@ -2250,9 +2745,7 @@ def get_profile_settings(home: str | Path | None = None) -> dict[str, Any]:
         if isinstance(mode, str) and mode.strip():
             norm = _normalize_runtime_mode(mode)
             if norm in PROFILE_RUNTIME_MODES:
-                legacy_old_default = legacy and norm == "approval-required" and "allowFullAccess" in data
-                if not legacy_old_default:
-                    out["defaultRuntimeMode"] = norm
+                out["defaultRuntimeMode"] = norm
         for key in ("updatedAt", "setBy", "appliedByProfile"):
             if isinstance(data.get(key), str):
                 out[key] = data[key]
@@ -2587,6 +3080,46 @@ def _is_elevated_mode(mode: str | None) -> bool:
     return _normalize_runtime_mode(mode) in ELEVATED_RUNTIME_MODES or str(mode or "").strip().lower() in ELEVATED_RUNTIME_MODES
 
 
+def entry_owned_by_profile(entry: dict[str, Any] | None, current_profile_key: str | None = None) -> bool:
+    """True only for threads started by this Hermes profile (never auto-archive external threads).
+
+    Legacy entries without ``createdByHermes`` count as owned only when they are
+    Hermes-bound (non-empty ``hermesSessions``).
+    """
+    if not isinstance(entry, dict):
+        return False
+    created = entry.get("createdByHermes")
+    if created is False:
+        return False
+    cur = current_profile_key if current_profile_key is not None else profile_key()
+    if created is True:
+        owner = entry.get("createdByProfile")
+        return owner in (cur, None, "")
+    return bool(entry.get("hermesSessions"))
+
+
+def runtime_escalation_error(exc: Exception, requested_mode: str = "") -> T3LocalError | None:
+    """Translate T3's ``runtime_mode_escalation_denied`` refusal into a clean structured English error."""
+    text = str(getattr(exc, "detail", None) or exc or "")
+    if "runtime_mode_escalation_denied" not in text and "broader than parent mode" not in text:
+        return None
+    mode = (_normalize_runtime_mode(requested_mode) if requested_mode else "") or "full-access"
+    return T3LocalError(
+        403,
+        (
+            f"Local T3 refused to start a child in '{mode}' mode because this MCP caller is capped at a narrower "
+            "runtime mode (MCP client sessions default to 'approval-required'). Choose 'approval-required' or "
+            "'auto-accept-edits', or change an existing thread's mode from the T3Agents console."
+        ),
+        extra={
+            "code": "runtime_mode_escalation_denied",
+            "requestedRuntimeMode": mode,
+            "detail": text[:400],
+        },
+        code="runtime_mode_escalation_denied",
+    )
+
+
 def resolve_dispatch_selection(
     providers: list[dict[str, Any]],
     agent: str | None = None,
@@ -2607,7 +3140,7 @@ def resolve_dispatch_selection(
         assert chosen is not None
     else:
         if not ready:
-            raise T3LocalError(503, "本地 T3 当前没有可用的 Provider（请检查 Pi 或其他 CLI 配置）")
+            raise T3LocalError(503, "No ready local T3 provider is available (check Pi or another CLI configuration).")
         chosen = next((p for p in ready if p.get("providerInstanceId") == DEFAULT_PROVIDER_ID or p.get("shortName") == "pi"), None)
         if chosen is None:
             chosen = ready[0]
@@ -2635,7 +3168,7 @@ def resolve_dispatch_selection(
                 "field": "model",
                 "requested": requested_model,
                 "applied": requested_model,
-                "message": f"模型 '{requested_model}' 不在 {display} 的短名单中，已尝试透传（由 T3 校验）",
+                "message": f"Model '{requested_model}' is not in the {display} shortlist; passing it through to T3 for validation",
             })
         else:
             chosen_model = default_model
@@ -2645,7 +3178,7 @@ def resolve_dispatch_selection(
                 "field": "model",
                 "requested": requested_model,
                 "applied": chosen_model,
-                "message": f"{display} 不支持模型 '{requested_model}'，已回退为默认模型 '{chosen_model}'",
+                "message": f"{display} does not support model '{requested_model}'; fell back to default model '{chosen_model}'",
             })
     else:
         chosen_model = default_model
@@ -2671,7 +3204,7 @@ def resolve_dispatch_selection(
         supported_low.setdefault(m.lower(), m)
         supported_low.setdefault(_normalize_runtime_mode(m).lower(), m)
     pref = _normalize_runtime_mode(default_runtime_mode or DEFAULT_RUNTIME_MODE) or DEFAULT_RUNTIME_MODE
-    preferred_modes = (pref, DEFAULT_RUNTIME_MODE, "approval-required", "auto-accept-edits", "ask", "default")
+    preferred_modes = (pref, DEFAULT_RUNTIME_MODE, "approval-required", "auto-accept-edits", "full-access", "ask", "default")
     chosen_mode = ""
     if not supported_modes:
         chosen_mode = pref
@@ -2820,16 +3353,16 @@ def build_thread_configure_selection(
             available = [agent_summary(p) for p in providers if p.get("ready")]
             raise T3LocalError(
                 400,
-                f"当前线程 Provider '{cur_pid}' 不可用，请先通过 agent 指定已就绪的 Agent",
+                f"Current thread provider '{cur_pid}' is unavailable. Specify a ready agent via the agent field first.",
                 extra={"availableAgents": available, "requestedAgent": cur_pid},
             )
         if not provider.get("ready"):
             constraints = provider.get("constraints") or []
             available = [agent_summary(p) for p in providers if p.get("ready")]
-            reason = "; ".join(str(c) for c in constraints) if constraints else "无可用模型"
+            reason = "; ".join(str(c) for c in constraints) if constraints else "no available models"
             raise T3LocalError(
                 400,
-                f"Provider '{cur_pid}' 未就绪（{reason}）",
+                f"Provider '{cur_pid}' is not ready ({reason})",
                 extra={"availableAgents": available, "constraints": constraints, "providerInstanceId": cur_pid},
             )
 
@@ -2849,7 +3382,7 @@ def build_thread_configure_selection(
         else:
             raise T3LocalError(
                 400,
-                f"Provider '{pid}' 不支持模型 '{requested_model}'（可选: {', '.join(model_ids) or '无'}）",
+                f"Provider '{pid}' does not support model '{requested_model}' (available: {', '.join(model_ids) or 'none'})",
                 extra={"supportedValues": model_ids, "supportedModels": model_ids, "providerInstanceId": pid},
             )
     else:
@@ -2870,10 +3403,10 @@ def build_thread_configure_selection(
             req = str(thinking_level).strip()
             opt = find_thinking_option(model_obj)
             if opt is None:
-                text_values = ", ".join(model_ids) or "无"
+                text_values = ", ".join(model_ids) or "none"
                 raise T3LocalError(
                     400,
-                    f"模型 '{target_model}' 不支持思考等级设置（当前 Provider '{pid}' 可选模型: {text_values}）",
+                    f"Model '{target_model}' does not support thinking level settings (current provider '{pid}' models: {text_values})",
                     extra={"supportedValues": [], "thinkingOptionId": None, "providerInstanceId": pid, "model": target_model},
                 )
             option_id = str(opt.get("id") or "thinking")
@@ -2900,7 +3433,7 @@ def build_thread_configure_selection(
             if matched is None:
                 raise T3LocalError(
                     400,
-                    f"模型 '{target_model}' 不支持思考等级 '{req}'（可选: {', '.join(values)}）",
+                    f"Model '{target_model}' does not support thinking level '{req}' (allowed: {', '.join(values)})",
                     extra={
                         "supportedValues": values,
                         "thinkingOptionId": option_id,
@@ -3443,6 +3976,7 @@ class RegistryStore:
                         "thinkingOptionId": t.get("thinkingOptionId") or "",
                         "thinkingLevel": t.get("thinkingLevel") or "",
                         "thinkingSupported": bool(t.get("thinkingSupported") or False),
+                        "createdByHermes": False,
                     }
                     changed = True
                 else:
@@ -3595,9 +4129,15 @@ class RegistryStore:
                     "thinkingOptionId": extra_fields.get("thinkingOptionId", ""),
                     "thinkingLevel": extra_fields.get("thinkingLevel", ""),
                     "thinkingSupported": bool(extra_fields.get("thinkingSupported", False)),
+                    "createdByHermes": True,
+                    "createdByProfile": profile_key(),
                 }
                 reg_threads[thread_id] = entry
             else:
+                if entry.get("createdByHermes") is not True:
+                    entry["createdByHermes"] = True
+                if not entry.get("createdByProfile"):
+                    entry["createdByProfile"] = profile_key()
                 entry.setdefault("status", "idle")
                 entry.setdefault("parentThreadId", None)
                 entry.setdefault("waitingForInput", False)
@@ -4900,7 +5440,7 @@ def parse_thread_activity(raw: dict[str, Any]) -> dict[str, Any]:
                 "subagentThreadId": child_tid,
                 "title": title,
                 "status": item.get("status") or "",
-                "summary": _truncate(f"子线程 {child_tid}: {title}"),
+                "summary": _truncate(f"Child thread {child_tid}: {title}"),
                 "timestamp": ts,
                 "raw": item,
             }
@@ -4918,10 +5458,10 @@ def parse_thread_activity(raw: dict[str, Any]) -> dict[str, Any]:
             entries.append({
                 "id": item_id,
                 "kind": "thinking",
-                "title": "思考",
+                "title": "Thinking",
                 "rawType": kind_raw,
                 "collapsible": True,
-                "summary": _truncate(first_line, 100) if first_line else "思考过程",
+                "summary": _truncate(first_line, 100) if first_line else "Thinking process",
                 "text": stripped,
                 "status": item.get("status") or "completed",
                 "timestamp": ts,
@@ -4982,9 +5522,9 @@ def parse_thread_activity(raw: dict[str, Any]) -> dict[str, Any]:
                 summary = result_summary
             detail_lines: list[str] = []
             if args_str:
-                detail_lines.append(f"参数:\n{args_str}")
+                detail_lines.append(f"Arguments:\n{args_str}")
             if res_str:
-                detail_lines.append(f"输出:\n{res_str}")
+                detail_lines.append(f"Output:\n{res_str}")
             if detail_lines:
                 detail_text = "\n".join(detail_lines)
             elif raw_text.strip():
@@ -5453,7 +5993,7 @@ def build_sync_summary(meta: dict[str, Any], parsed: dict[str, Any], max_chars: 
     tid = meta.get("threadId") or ""
     proj = meta.get("projectName") or meta.get("workspaceRoot") or "Scratch"
     status = parsed.get("status") or "idle"
-    latest = parsed.get("latestAssistantText") or "(暂无助手回复)"
+    latest = parsed.get("latestAssistantText") or "(no assistant reply yet)"
 
     recent_user = ""
     for m in reversed(parsed.get("messages") or []):
@@ -5462,15 +6002,15 @@ def build_sync_summary(meta: dict[str, Any], parsed: dict[str, Any], max_chars: 
             break
 
     lines = [
-        f"[本地子 Agent 同步: @t3:{alias} | threadId={tid} | 项目={proj} | 状态={status}]",
+        f"[Local sub-agent sync: @t3:{alias} | threadId={tid} | project={proj} | status={status}]",
     ]
     if recent_user:
-        lines.append(f"最近指令: {_truncate(recent_user, 220)}")
-    lines.append("最新结论:")
+        lines.append(f"Latest instruction: {_truncate(recent_user, 220)}")
+    lines.append("Latest conclusion:")
     lines.append(latest)
     text = "\n".join(lines)
     if len(text) > max_chars:
-        text = text[: max_chars - 20].rstrip() + "\n…(已截断)"
+        text = text[: max_chars - 20].rstrip() + "\n...(truncated)"
     return text
 
 
@@ -5546,7 +6086,7 @@ def find_t3_cli() -> str | None:
 def _run_t3_cli(args: list[str], *, timeout: float = 10.0) -> subprocess.CompletedProcess[str]:
     cli = find_t3_cli()
     if not cli:
-        raise T3LocalError(503, "未找到本机 t3 CLI，无法自动管理 T3 浏览器配对。")
+        raise T3LocalError(503, "Local t3 CLI not found; cannot manage T3 browser pairing automatically.")
     cmd = [cli, *args, *_t3_base_dir_args()]
     kwargs: dict[str, Any] = {
         "capture_output": True,
@@ -5806,7 +6346,7 @@ def prepare_browser_open(target_url: str | None = None, force_pair: bool = False
         final_target = base
     status = get_browser_pairing_status(force=True)
     if not status.get("t3CliFound"):
-        raise T3LocalError(503, "未找到本机 t3 CLI，无法自动生成 T3 浏览器配对链接。")
+        raise T3LocalError(503, "Local t3 CLI not found; cannot generate a T3 browser pairing link automatically.")
 
     if not force_pair and status.get("status") == "active":
         return {
@@ -5837,25 +6377,25 @@ def prepare_browser_open(target_url: str | None = None, force_pair: bool = False
             timeout=10.0,
         )
     except subprocess.TimeoutExpired as exc:
-        raise T3LocalError(504, "调用 t3 auth pairing create 超时。") from exc
+        raise T3LocalError(504, "Timed out calling t3 auth pairing create.") from exc
 
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
-        raise T3LocalError(502, f"生成 T3 浏览器配对链接失败: {err[:240]}")
+        raise T3LocalError(502, f"Failed to generate a T3 browser pairing link: {err[:240]}")
 
     try:
         created = json.loads(proc.stdout or "{}")
     except (json.JSONDecodeError, ValueError) as exc:
-        raise T3LocalError(502, "解析 t3 auth pairing create 输出失败。") from exc
+        raise T3LocalError(502, "Failed to parse t3 auth pairing create output.") from exc
 
     pair_url = str(created.get("pairUrl") or "").strip()
     if not pair_url:
         cred = str(created.get("credential") or "").strip()
         if not cred:
-            raise T3LocalError(502, "t3 auth pairing create 未返回 pairUrl 或 credential。")
+            raise T3LocalError(502, "t3 auth pairing create did not return pairUrl or credential.")
         pair_url = f"{base}/pair#token={cred}"
 
-    pair_url = validate_loopback_url(pair_url, name="pairUrl")
+    pair_url = validate_loopback_url(pair_url, name="pairUrl", allow_fragment=True)
     invalidate_browser_pairing_cache()
     reason = "manual_repair" if force_pair else str(status.get("status") or "unpaired")
     return {
