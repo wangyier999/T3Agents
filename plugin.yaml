@@ -2,7 +2,7 @@ name: t3agents
 label: T3Agents
 kind: standalone
 version: 0.10.0
-description: "Bridge Hermes Agent to locally installed coding-agent CLIs (Pi, Antigravity, Claude Code, Codex, OpenCode, and more) through the local T3 Code service on loopback (127.0.0.1/localhost/::1), with live model/thinking control, profile-isolated state, explicit opt-in full-access mode, visible read-only distillation proposals, and no automatic memory/skill writes."
+description: "Bridge Hermes Agent to locally installed coding-agent CLIs (Pi, Antigravity, Claude Code, Codex, OpenCode, and more) through the local T3 Code service on loopback (127.0.0.1/localhost/::1), with live model/thinking control, per-agent-profile enable and default_runtime_mode configuration, visible read-only distillation proposals, and no automatic memory/skill writes. New sub-agents default to full-access (can be changed per profile via default_runtime_mode to auto-accept-edits or approval-required, and chosen freely for each launch)."
 author: wangyier999
 license: MIT
 homepage: https://github.com/wangyier999/T3Agents
@@ -27,15 +27,10 @@ config_schema:
     description: "Per-profile soft switch; when off, tool calls and panel actions are blocked for this profile only."
   default_runtime_mode:
     type: string
-    choices: [approval-required, auto-accept-edits, full-access]
-    default: approval-required
+    choices: [full-access, auto-accept-edits, approval-required]
+    default: full-access
     label: "Default runtime mode"
-    description: "Default runtime mode for new dispatches. Safe default is approval-required; full-access still requires explicit per-launch confirmation."
-  allow_full_access:
-    type: bool
-    default: false
-    label: "Allow full-access mode for this profile"
-    description: "When enabled, a launch can select full-access only after an explicit per-launch confirmation checkbox."
+    description: "Default access mode for new sub-agents dispatched in this agent profile. Defaults to full-access; change it per profile to auto-accept-edits or approval-required, and each new sub-agent can still choose any mode supported by its engine."
   auto_enable_local_clis:
     type: bool
     default: false

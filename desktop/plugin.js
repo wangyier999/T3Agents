@@ -12,7 +12,7 @@
  */
 import { Codicon, Popover, PopoverContent, PopoverTrigger, cn, host, usePluginI18n, useValue } from '@hermes/plugin-sdk'
 import { Fragment, jsx, jsxs } from 'react/jsx-runtime'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
 // ---------------------------------------------------------------------------
 // Pure logic (no SDK/DOM dependencies; covered by node tests)
@@ -57,18 +57,21 @@ const EN_MESSAGES = {
   'brand.name': 'T3Agents',
   'brand.entryTitle': 'T3Agents (mention @t3, create, view drawer)',
   'brand.consoleTitle': 'Open T3Agents console',
-  'brand.distillHint': 'Fill the main composer with a read-only review prompt',
+  'brand.distillHint': 'Run read-only distillation in the main chat immediately',
   'brand.applyHint': 'Fill the main composer with an explicit confirmation to write proposed memory/skill updates',
   'panel.new': 'New',
   'panel.hideNew': 'Hide form',
   'panel.cleanup': 'Clean expired',
   'panel.cleaning': 'Cleaning...',
-  'panel.tab_current': 'Current',
-  'panel.tab_current_n': n => `Current (${n})`,
-  'panel.tab_project_n': n => `This project (${n})`,
+  'panel.tab_current': 'Current session',
+  'panel.tab_current_n': n => `Current session (${n})`,
+  'panel.tab_project_n': n => `Project (${n})`,
+  'panel.tab_agent_n': n => `Agent (${n})`,
   'panel.tab_all_n': n => `All (${n})`,
   'panel.tab_expired_n': n => `Expired (${n})`,
   'panel.empty_session': 'No sub-agent is bound to this conversation yet. Use New or mention @t3 in the composer.',
+  'panel.empty_project': 'This session is not in a project folder, or there are no active sub-agents in this project.',
+  'panel.empty_agent': 'No active sub-agents under this agent.',
   'panel.empty_other': 'No matching T3Agents sub-agents.',
   'panel.mention': 'Mention',
   'panel.archive': 'Archive',
@@ -112,9 +115,9 @@ const EN_MESSAGES = {
   'launch.thinking_default_named': name => `Default (${name})`,
   'launch.thinking_unsupported': 'This model does not support thinking level selection',
   'launch.runtime_mode': 'Runtime mode',
-  'launch.runtime_mode_default': 'Default (approval-required)',
-  'launch.runtime_mode_safe_only': 'This provider only offers elevated runtime modes; explicit confirmation in settings is required.',
-  'launch.full_access_warning': 'Full-access grants broad local execution permissions. Only select it when you explicitly trust this task.',
+  'launch.runtime_mode_default': 'Default (profile setting)',
+  'launch.runtime_mode_safe_only': 'Default (this engine only offers elevated runtime modes)',
+  'launch.full_access_warning': 'Full-access grants broad local execution permissions and is the default access mode; you can change the default in plugin settings or pick another mode for each launch.',
   'launch.full_access_confirm': 'I understand this grants full local access and I explicitly choose it for this launch.',
   'launch.alias': 'Alias (optional, used for @t3:alias)',
   'launch.alias_placeholder': 'Optional; derived from the task when left empty',
@@ -153,19 +156,26 @@ const EN_MESSAGES = {
   'detail.rename_failed': 'Rename failed',
   'detail.send_failed': 'Send failed',
   'detail.distill_filled': 'Read-only review prompt inserted into the main composer. Review it and press Send.',
+  'detail.distill_started': 'Started distillation in the main chat.',
   'detail.apply_filled': 'Explicit confirmation prompt inserted into the main composer. Review it and press Send to write proposals.',
-  'detail.cfg_title': 'Model and thinking settings',
-  'detail.cfg_open_title': 'Adjust engine, model, and thinking level',
+  'detail.cfg_title': 'Model, thinking & permissions',
+  'detail.cfg_open_title': 'Adjust engine, model, thinking level, and runtime permissions',
   'detail.cfg_runtime_mode': 'Runtime mode',
   'detail.cfg_elevated_warning': 'This thread runs in an elevated mode (full-access).',
-  'detail.cfg_updated': 'Model and thinking level updated',
+  'detail.cfg_updated': 'Model, thinking, and runtime mode updated',
   'detail.cfg_update_failed': 'Update failed',
+  'group.agent_fallback': 'Hermes',
+  'group.unnamed_session': 'Unnamed session',
+  'group.unassigned_session': 'Unbound session',
+  'toolbar.sync_refresh': 'Refresh & sync',
+  'toolbar.syncing': 'Refreshing...',
+  'toolbar.synced': 'Refreshed threads, CLIs, and models',
   'models.updated': 'Model catalog changed; selections were reconciled.',
   'models.refresh': 'Refresh models',
   'models.refreshing': 'Refreshing...',
   'models.refreshed': 'Model list refreshed',
   'models.refresh_unavailable': 'T3 did not expose an RPC model refresh. Restart the T3 service explicitly if models are still stale.',
-  'models.restart_t3': 'Restart T3 service...',
+  'models.restart_t3': 'Restart T3',
   'models.restart_confirm': 'Restart the local T3 service now? Running sub-agents may be interrupted.',
   'models.restarted': 'T3 service restarted',
   'cli.scan': 'Scan CLIs',
@@ -224,7 +234,7 @@ const EN_MESSAGES = {
   'notify.warning': 'Warning',
   'error.unknown': 'Unexpected error',
   'error.profile_disabled': 'T3Agents is disabled for this agent profile.',
-  'error.elevated_mode_requires_opt_in': 'Full-access mode requires explicit user confirmation and the profile Allow full-access setting.',
+  'error.elevated_mode_requires_opt_in': 'Selected runtime mode is not supported by this engine.',
   'error.not_found': 'Resource not found.',
   'error.invalid_endpoint': 'Only loopback http(s) endpoints are allowed.',
   'error.confirm_required': 'Explicit confirmation is required.',
@@ -286,18 +296,21 @@ const ZH_MESSAGES = {
   'brand.name': 'T3Agents',
   'brand.entryTitle': 'T3Agents（@t3 点名复用 / 新建 / 查看抽屉）',
   'brand.consoleTitle': '打开 T3Agents 控制台',
-  'brand.distillHint': '在主输入框填入只读复盘提示词',
+  'brand.distillHint': '直接在主对话中运行只读总结沉淀',
   'brand.applyHint': '在主输入框填入显式确认提示词，以写入建议的记忆/技能更新',
   'panel.new': '新建',
   'panel.hideNew': '收起',
   'panel.cleanup': '清理过期',
   'panel.cleaning': '清理中…',
-  'panel.tab_current': '当前',
-  'panel.tab_current_n': n => `当前 (${n})`,
-  'panel.tab_project_n': n => `本项目 (${n})`,
+  'panel.tab_current': '当前会话',
+  'panel.tab_current_n': n => `当前会话 (${n})`,
+  'panel.tab_project_n': n => `项目 (${n})`,
+  'panel.tab_agent_n': n => `智能体 (${n})`,
   'panel.tab_all_n': n => `全部 (${n})`,
   'panel.tab_expired_n': n => `已过期 (${n})`,
-  'panel.empty_session': '当前对话尚未绑定 T3Agents 子 Agent，可点「新建」或在主输入框输入 @t3。',
+  'panel.empty_session': '当前会话尚未绑定 T3Agents 子 Agent，可点「新建」或在主输入框输入 @t3。',
+  'panel.empty_project': '当前会话未关联项目文件夹，或该项目下暂无活跃子 Agent。',
+  'panel.empty_agent': '当前智能体下暂无活跃子 Agent。',
   'panel.empty_other': '暂无匹配的 T3Agents 子 Agent。',
   'panel.mention': '点名',
   'panel.archive': '归档',
@@ -341,9 +354,9 @@ const ZH_MESSAGES = {
   'launch.thinking_default_named': name => `默认 (${name})`,
   'launch.thinking_unsupported': '该模型不支持调整思考等级',
   'launch.runtime_mode': '运行模式',
-  'launch.runtime_mode_default': '默认（approval-required）',
-  'launch.runtime_mode_safe_only': '该 Provider 仅提供高权限运行模式，需在设置中显式授权并确认。',
-  'launch.full_access_warning': 'full-access 会授予较宽的本地执行权限，仅在你明确信任本次任务时选择。',
+  'launch.runtime_mode_default': '默认（跟随配置）',
+  'launch.runtime_mode_safe_only': '默认（该引擎仅支持高权限模式）',
+  'launch.full_access_warning': 'full-access 会授予较宽的本地执行权限，且现在是默认访问权限；你可以在插件配置中更改默认值，或在每次新建时选择其他模式。',
   'launch.full_access_confirm': '我已了解 full-access 会授予完整本地访问权限，并明确为本次派发选择它。',
   'launch.alias': '别名（可选，用于 @t3:别名）',
   'launch.alias_placeholder': '可选，留空将按任务自动生成简短别名',
@@ -382,19 +395,26 @@ const ZH_MESSAGES = {
   'detail.rename_failed': '改名失败',
   'detail.send_failed': '发送失败',
   'detail.distill_filled': '已将只读复盘提示词填入主输入框，请检查后按发送键。',
+  'detail.distill_started': '已在主对话中启动总结沉淀。',
   'detail.apply_filled': '已将显式确认提示词填入主输入框，请检查后按发送键写入建议。',
-  'detail.cfg_title': '模型与思考设置',
-  'detail.cfg_open_title': '调整引擎、模型与思考等级',
+  'detail.cfg_title': '模型、思考与运行权限',
+  'detail.cfg_open_title': '调整引擎、模型、思考等级与运行权限',
   'detail.cfg_runtime_mode': '运行模式',
   'detail.cfg_elevated_warning': '该线程正在使用高权限运行模式（full-access）。',
-  'detail.cfg_updated': '已更新模型与思考等级',
+  'detail.cfg_updated': '已更新模型、思考等级与运行权限',
   'detail.cfg_update_failed': '更新失败',
+  'group.agent_fallback': 'Hermes',
+  'group.unnamed_session': '未命名会话',
+  'group.unassigned_session': '未关联会话',
+  'toolbar.sync_refresh': '刷新同步',
+  'toolbar.syncing': '刷新中…',
+  'toolbar.synced': '已刷新线程、CLI 与模型列表',
   'models.updated': '模型目录已变化，已校正当前选择。',
   'models.refresh': '刷新模型',
   'models.refreshing': '刷新中…',
   'models.refreshed': '模型列表已刷新',
   'models.refresh_unavailable': 'T3 未提供 RPC 模型刷新；若模型仍为旧列表，请显式重启 T3 服务。',
-  'models.restart_t3': '重启 T3 服务…',
+  'models.restart_t3': '重启 T3 服务',
   'models.restart_confirm': '立即重启本地 T3 服务？运行中的子 Agent 可能被中断。',
   'models.restarted': 'T3 服务已重启',
   'cli.scan': '扫描 CLI',
@@ -453,7 +473,7 @@ const ZH_MESSAGES = {
   'notify.warning': '警告',
   'error.unknown': '发生未知错误',
   'error.profile_disabled': '当前智能体配置已关闭 T3Agents。',
-  'error.elevated_mode_requires_opt_in': 'full-access 需要显式用户确认，并开启配置中的“允许 full-access”。',
+  'error.elevated_mode_requires_opt_in': '所选运行模式不被当前引擎支持。',
   'error.not_found': '未找到资源。',
   'error.invalid_endpoint': '仅允许回环 http(s) 地址。',
   'error.confirm_required': '需要显式确认。',
@@ -479,6 +499,24 @@ const ZH_MESSAGES = {
   'time.hours': n => `${n}小时前`,
   'time.days': n => `${n}天前`,
 }
+
+function toNestedMessages(flat) {
+  const nested = {}
+  for (const [key, value] of Object.entries(flat || {})) {
+    const parts = String(key).split('.')
+    let node = nested
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      const part = parts[i]
+      if (!node[part] || typeof node[part] !== 'object') node[part] = {}
+      node = node[part]
+    }
+    node[parts[parts.length - 1]] = value
+  }
+  return nested
+}
+
+const HOST_EN_MESSAGES = toNestedMessages(EN_MESSAGES)
+const HOST_ZH_MESSAGES = toNestedMessages(ZH_MESSAGES)
 
 const STATUS_COLORS = {
   running: 'var(--ui-accent)',
@@ -569,7 +607,7 @@ function isThreadBound(t, ids) {
   return sessions.some(s => list.includes(s))
 }
 
-function classifyThreadView(t, { sessionIds = [], cwd = null, projectId = null, ttlDays = 7 } = {}) {
+function classifyThreadView(t, { sessionIds = [], cwd = null, projectId = null, ttlDays = 14 } = {}) {
   if (!t) return 'other'
   const known = ['current', 'project', 'other', 'expired', 'archived', 'child']
   if (typeof t.category === 'string' && known.includes(t.category)) return t.category
@@ -663,7 +701,7 @@ function diffModelSignature(oldSig, newSig) {
   return Boolean(oldSig && newSig && oldSig !== newSig)
 }
 
-function reconcileSelection(selection, providers, defaultRuntimeMode = 'approval-required') {
+function reconcileSelection(selection, providers, defaultRuntimeMode = 'full-access') {
   const next = { ...(selection || {}) }
   const provider = (providers || []).find(p => (p.instanceId || p.providerInstanceId) === next.providerId)
   if (next.providerId && !provider && providers && providers.length > 0) {
@@ -683,12 +721,12 @@ function reconcileSelection(selection, providers, defaultRuntimeMode = 'approval
   }
   const modes = active?.runtimeModes || []
   if (!next.runtimeMode && modes.length > 0) {
-    const safePrefs = [defaultRuntimeMode, 'approval-required', 'auto-accept-edits', 'ask', 'default']
-    const safe = safePrefs.find(m => modes.includes(m))
-    if (safe) next.runtimeMode = safe
-  }
-  if (next.runtimeMode && isElevatedMode(next.runtimeMode) && !next.confirmFullAccess) {
-    next.needsConfirm = true
+    const pref = defaultRuntimeMode || 'full-access'
+    if (modes.includes(pref)) {
+      next.runtimeMode = pref
+    } else {
+      next.runtimeMode = modes[0]
+    }
   }
   return next
 }
@@ -774,6 +812,352 @@ function pickDefaultModelId(models) {
   const nonDefault = models.find(m => m && m.id && m.id !== 'default')
   return nonDefault?.id || models[0]?.id || ''
 }
+const PROVIDER_ICONS = {
+  "pi": {
+    "kind": "svg",
+    "viewBox": "165.29 165.29 469.43 469.43",
+    "themed": true,
+    "fillLight": "#0F0F0F",
+    "fillDark": "#F5F5F5",
+    "paths": [
+      {
+        "d": "M165.29 165.29H517.36V400H400V517.36H282.65V634.72H165.29ZM282.65 282.65V400H400V282.65Z",
+        "fillRule": "evenodd"
+      },
+      {
+        "d": "M517.36 400H634.72V634.72H517.36Z"
+      }
+    ]
+  },
+  "claudeAgent": {
+    "kind": "svg",
+    "viewBox": "0 0 256 257",
+    "fill": "#d97757",
+    "paths": [
+      {
+        "d": "m50.228 170.321 50.357-28.257.843-2.463-.843-1.361h-2.462l-8.426-.518-28.775-.778-24.952-1.037-24.175-1.296-6.092-1.297L0 125.796l.583-3.759 5.12-3.434 7.324.648 16.202 1.101 24.304 1.685 17.629 1.037 26.118 2.722h4.148l.583-1.685-1.426-1.037-1.101-1.037-25.147-17.045-27.22-18.017-14.258-10.37-7.713-5.25-3.888-4.925-1.685-10.758 7-7.713 9.397.649 2.398.648 9.527 7.323 20.35 15.75L94.817 91.9l3.889 3.24 1.555-1.102.195-.777-1.75-2.917-14.453-26.118-15.425-26.572-6.87-11.018-1.814-6.61c-.648-2.723-1.102-4.991-1.102-7.778l7.972-10.823L71.42 0 82.05 1.426l4.472 3.888 6.61 15.101 10.694 23.786 16.591 32.34 4.861 9.592 2.592 8.879.973 2.722h1.685v-1.556l1.36-18.211 2.528-22.36 2.463-28.776.843-8.1 4.018-9.722 7.971-5.25 6.222 2.981 5.12 7.324-.713 4.73-3.046 19.768-5.962 30.98-3.889 20.739h2.268l2.593-2.593 10.499-13.934 17.628-22.036 7.778-8.749 9.073-9.657 5.833-4.601h11.018l8.1 12.055-3.628 12.443-11.342 14.388-9.398 12.184-13.48 18.147-8.426 14.518.778 1.166 2.01-.194 30.46-6.481 16.462-2.982 19.637-3.37 8.88 4.148.971 4.213-3.5 8.62-20.998 5.184-24.628 4.926-36.682 8.685-.454.324.519.648 16.526 1.555 7.065.389h17.304l32.21 2.398 8.426 5.574 5.055 6.805-.843 5.184-12.962 6.611-17.498-4.148-40.83-9.721-14-3.5h-1.944v1.167l11.666 11.406 21.387 19.314 26.767 24.887 1.36 6.157-3.434 4.86-3.63-.518-23.526-17.693-9.073-7.972-20.545-17.304h-1.36v1.814l4.73 6.935 25.017 37.59 1.296 11.536-1.814 3.76-6.481 2.268-7.13-1.297-14.647-20.544-15.1-23.138-12.185-20.739-1.49.843-7.194 77.448-3.37 3.953-7.778 2.981-6.48-4.925-3.436-7.972 3.435-15.749 4.148-20.544 3.37-16.333 3.046-20.285 1.815-6.74-.13-.454-1.49.194-15.295 20.999-23.267 31.433-18.406 19.702-4.407 1.75-7.648-3.954.713-7.064 4.277-6.286 25.47-32.405 15.36-20.092 9.917-11.6-.065-1.686h-.583L44.07 198.125l-12.055 1.555-5.185-4.86.648-7.972 2.463-2.593 20.35-13.999-.064.065Z"
+      }
+    ]
+  },
+  "codex": {
+    "kind": "svg",
+    "viewBox": "100 100 411 411",
+    "fillRule": "evenodd",
+    "paths": [
+      {
+        "d": "M252.794 108.802C289.191 99.0484 326.265 110.305 351.148 135.135C385.113 126.072 422.85 134.862 449.492 161.505C476.136 188.149 484.925 225.888 475.862 259.85V259.854C500.696 284.735 511.95 321.81 502.198 358.207C492.447 394.602 464.161 421.084 430.215 430.217C421.083 464.162 394.603 492.448 358.206 502.199C321.812 511.951 284.734 500.693 259.852 475.864C225.887 484.927 188.15 476.137 161.507 449.495C134.864 422.851 126.073 385.111 135.136 351.149C110.304 326.266 99.0496 289.192 108.801 252.795C118.552 216.4 146.84 189.918 180.784 180.785C189.917 146.841 216.396 118.553 252.794 108.802ZM374.292 407.145C374.292 411.271 372.092 415.086 368.517 417.148L283.723 466.102C302.487 480.585 327.555 486.459 352.217 479.852C386.997 470.532 410.068 439.312 410.555 405.006V317.717C410.555 315.08 409.125 312.621 406.843 311.303L374.292 292.509V407.145ZM251.868 415.897C248.296 417.959 243.893 417.959 240.317 415.897L155.526 366.942C152.366 390.436 159.811 415.08 177.866 433.136H177.863C203.325 458.594 241.896 462.962 271.85 446.232L347.449 402.586C349.735 401.268 351.148 398.8 351.148 396.163V358.579L251.868 415.897ZM368.602 220.628C366.319 219.309 363.474 219.318 361.191 220.637L328.641 239.431L427.921 296.749C431.496 298.811 433.697 302.627 433.697 306.752V404.661C455.622 395.654 473.244 376.881 479.851 352.218C489.169 317.442 473.668 281.85 444.201 264.274L368.602 220.628ZM177.303 206.34C155.377 215.348 137.756 234.122 131.148 258.783C121.832 293.561 137.331 329.153 166.799 346.727L242.398 390.373C244.68 391.692 247.525 391.684 249.807 390.366L282.357 371.572L183.078 314.253C179.504 312.189 177.303 308.375 177.303 304.251V206.34ZM259.849 279.145V331.858L305.5 358.213L351.15 331.858V279.145L305.5 252.789L259.849 279.145ZM327.276 144.9C308.512 130.418 283.445 124.543 258.782 131.15C224.002 140.471 200.931 171.691 200.445 205.995V293.286C200.445 295.923 201.875 298.381 204.158 299.7L236.707 318.493V203.856C236.707 199.731 238.909 195.916 242.483 193.853L327.276 144.9ZM433.137 177.867C407.675 152.407 369.103 148.038 339.149 164.769L263.55 208.415C261.265 209.734 259.852 212.202 259.852 214.838V252.423L359.132 195.105C362.703 193.041 367.108 193.041 370.682 195.105L455.473 244.06C458.635 220.567 451.189 195.922 433.135 177.867H433.137Z"
+      }
+    ]
+  },
+  "antigravity": {
+    "kind": "image",
+    "viewBox": "0 0 128 128",
+    "dataUrl": "data:image/png;base64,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"
+  },
+  "opencode": {
+    "kind": "svg",
+    "viewBox": "0 0 32 40",
+    "themed": true,
+    "fillLight": "#211E1E",
+    "fillDark": "#F1ECEC",
+    "paths": [
+      {
+        "d": "M24 32H8V16H24V32Z",
+        "fillLight": "#CFCECD",
+        "fillDark": "#4B4646"
+      },
+      {
+        "d": "M24 8H8V32H24V8ZM32 40H0V0H32V40Z"
+      }
+    ]
+  },
+  "cursor": {
+    "kind": "svg",
+    "viewBox": "0 0 466.73 532.09",
+    "themed": true,
+    "fillLight": "#0F0F0F",
+    "fillDark": "#F5F5F5",
+    "paths": [
+      {
+        "d": "M457.43,125.94L244.42,2.96c-6.84-3.95-15.28-3.95-22.12,0L9.3,125.94c-5.75,3.32-9.3,9.46-9.3,16.11v247.99c0,6.65,3.55,12.79,9.3,16.11l213.01,122.98c6.84,3.95,15.28,3.95,22.12,0l213.01-122.98c5.75-3.32,9.3-9.46,9.3-16.11v-247.99c0-6.65-3.55-12.79-9.3-16.11h-.01ZM444.05,151.99l-205.63,356.16c-1.39,2.4-5.06,1.42-5.06-1.36v-233.21c0-4.66-2.49-8.97-6.53-11.31L24.87,145.67c-2.4-1.39-1.42-5.06,1.36-5.06h411.26c5.84,0,9.49,6.33,6.57,11.39h-.01Z"
+      }
+    ]
+  },
+  "grok": {
+    "kind": "svg",
+    "viewBox": "0 0 24 24",
+    "themed": true,
+    "fillLight": "#0F0F0F",
+    "fillDark": "#F5F5F5",
+    "paths": [
+      {
+        "d": "M9.26905 15.284L17.2479 9.36086C17.6391 9.07047 18.1981 9.18374 18.3845 9.63478C19.3655 12.0135 18.9272 14.8721 16.9755 16.8349C15.0238 18.7976 12.3082 19.228 9.8261 18.2477L7.1146 19.5102C11.0037 22.1834 15.7263 21.5223 18.6774 18.5525C21.0182 16.1985 21.7432 12.9897 21.0653 10.0961L21.0714 10.1023C20.0884 5.85143 21.3131 4.15233 23.8218 0.677913C23.8812 0.595532 23.9406 0.513151 24 0.428711L20.6987 3.74866V3.73836L9.267 15.2861"
+      },
+      {
+        "d": "M7.62249 16.7237C4.83113 14.0422 5.3124 9.89222 7.69417 7.49905C9.45541 5.72786 12.341 5.00497 14.86 6.06768L17.5653 4.81138C17.0779 4.45714 16.4533 4.07613 15.7365 3.80839C12.4966 2.46764 8.6178 3.13492 5.98413 5.78141C3.45081 8.32904 2.65415 12.2463 4.02219 15.5889C5.04412 18.0871 3.36889 19.8541 1.68137 21.6377C1.08337 22.2699 0.483318 22.9022 0 23.5716L7.62045 16.7257"
+      }
+    ]
+  },
+  "kiro": {
+    "kind": "svg",
+    "viewBox": "0 0 1200 1200",
+    "fill": "#9046FF",
+    "paths": [
+      {
+        "d": "M260 0H940A260 260 0 0 1 1200 260V940A260 260 0 0 1 940 1200H260A260 260 0 0 1 0 940V260A260 260 0 0 1 260 0ZM398.554 818.914C316.315 1001.03 491.477 1046.74 620.672 940.156C658.687 1059.66 801.052 970.473 852.234 877.795C964.787 673.567 919.318 465.357 907.64 422.374C827.637 129.443 427.623 128.946 358.8 423.865C342.651 475.544 342.402 534.18 333.458 595.051C328.986 625.86 325.507 645.488 313.83 677.785C306.873 696.424 297.68 712.819 282.773 740.645C259.915 783.881 269.604 867.113 387.87 823.883L399.051 818.914H398.554ZM636.123 549.353C603.328 549.353 598.359 510.097 598.359 486.742C598.359 465.623 602.086 448.977 609.293 438.293C615.504 428.852 624.697 424.131 636.123 424.131C647.555 424.131 657.492 428.852 664.447 438.541C672.398 449.474 676.623 466.12 676.623 486.742C676.623 525.998 661.471 549.353 636.375 549.353H636.123ZM771.24 549.353C738.445 549.353 733.477 510.097 733.477 486.742C733.477 465.623 737.203 448.977 744.41 438.293C750.621 428.852 759.814 424.131 771.24 424.131C782.672 424.131 792.609 428.852 799.564 438.541C807.516 449.474 811.74 466.12 811.74 486.742C811.74 525.998 796.588 549.353 771.492 549.353H771.24Z",
+        "fillRule": "evenodd"
+      },
+      {
+        "d": "M398.554 818.914C316.315 1001.03 491.477 1046.74 620.672 940.156C658.687 1059.66 801.052 970.473 852.234 877.795C964.787 673.567 919.318 465.357 907.64 422.374C827.637 129.443 427.623 128.946 358.8 423.865C342.651 475.544 342.402 534.18 333.458 595.051C328.986 625.86 325.507 645.488 313.83 677.785C306.873 696.424 297.68 712.819 282.773 740.645C259.915 783.881 269.604 867.113 387.87 823.883L399.051 818.914H398.554Z",
+        "fill": "#FFFFFF"
+      },
+      {
+        "d": "M636.123 549.353C603.328 549.353 598.359 510.097 598.359 486.742C598.359 465.623 602.086 448.977 609.293 438.293C615.504 428.852 624.697 424.131 636.123 424.131C647.555 424.131 657.492 428.852 664.447 438.541C672.398 449.474 676.623 466.12 676.623 486.742C676.623 525.998 661.471 549.353 636.375 549.353H636.123Z",
+        "fill": "#000000"
+      },
+      {
+        "d": "M771.24 549.353C738.445 549.353 733.477 510.097 733.477 486.742C733.477 465.623 737.203 448.977 744.41 438.293C750.621 428.852 759.814 424.131 771.24 424.131C782.672 424.131 792.609 428.852 799.564 438.541C807.516 449.474 811.74 466.12 811.74 486.742C811.74 525.998 796.588 549.353 771.492 549.353H771.24Z",
+        "fill": "#000000"
+      }
+    ]
+  },
+  "muse": {
+    "kind": "svg",
+    "viewBox": "0 0 287.56 191",
+    "fill": "#0081fb",
+    "paths": [
+      {
+        "d": "m31.06,125.96c0,10.98 2.41,19.41 5.56,24.51 4.13,6.68 10.29,9.51 16.57,9.51 8.1,0 15.51-2.01 29.79-21.76 11.44-15.83 24.92-38.05 33.99-51.98l15.36-23.6c10.67-16.39 23.02-34.61 37.18-46.96 11.56-10.08 24.03-15.68 36.58-15.68 21.07,0 41.14,12.21 56.5,35.11 16.81,25.08 24.97,56.67 24.97,89.27 0,19.38-3.82,33.62-10.32,44.87-6.28,10.88-18.52,21.75-39.11,21.75l0-31.02c17.63,0 22.03-16.2 22.03-34.74 0-26.42-6.16-55.74-19.73-76.69-9.63-14.86-22.11-23.94-35.84-23.94-14.85,0-26.8,11.2-40.23,31.17-7.14,10.61-14.47,23.54-22.7,38.13l-9.06,16.05c-18.2,32.27-22.81,39.62-31.91,51.75-15.95,21.24-29.57,29.29-47.5,29.29-21.27,0-34.72-9.21-43.05-23.09-6.8-11.31-10.14-26.15-10.14-43.06z"
+      },
+      {
+        "d": "m24.49,37.3c14.24-21.95 34.79-37.3 58.36-37.3 13.65,0 27.22,4.04 41.39,15.61 15.5,12.65 32.02,33.48 52.63,67.81l7.39,12.32c17.84,29.72 27.99,45.01 33.93,52.22 7.64,9.26 12.99,12.02 19.94,12.02 17.63,0 22.03-16.2 22.03-34.74l27.4-.86c0,19.38-3.82,33.62-10.32,44.87-6.28,10.88-18.52,21.75-39.11,21.75-12.8,0-24.14-2.78-36.68-14.61-9.64-9.08-20.91-25.21-29.58-39.71l-25.79-43.08c-12.94-21.62-24.81-37.74-31.68-45.04-7.39-7.85-16.89-17.33-32.05-17.33-12.27,0-22.69,8.61-31.41,21.78z"
+      },
+      {
+        "d": "m82.35,31.23c-12.27,0-22.69,8.61-31.41,21.78-12.33,18.61-19.88,46.33-19.88,72.95 0,10.98 2.41,19.41 5.56,24.51l-26.48,17.44c-6.8-11.31-10.14-26.15-10.14-43.06 0-30.75 8.44-62.8 24.49-87.55 14.24-21.95 34.79-37.3 58.36-37.3z"
+      }
+    ]
+  },
+  "fx": {
+    "kind": "svg",
+    "viewBox": "166.241 0 155.861 156",
+    "themed": true,
+    "fillLight": "#0F0F0F",
+    "fillDark": "#F5F5F5",
+    "paths": [
+      {
+        "d": "M237.89 0C243.18 0 249.38 1.42 253.03 3.07L255.09 4.01L250.08 18.63L247.68 17.75C244.9 16.72 241.94 15.8 238.49 15.8C234.98 15.8 232.79 16.56 231.08 18.32C229.23 20.23 227.63 23.64 226.23 29.76L226.23 29.76L226.23 29.76L225.14 34.85H241.67L260.43 34.95L260.69 34.95L260.84 35.17L278.85 61.63L296.74 34.95H320.87L291.68 76.74L322.1 119.75H299.33L299.18 119.55L241.14 40.48L239.35 49.4H222.07L205.69 127.21C203.93 135.71 201.19 142.84 196.78 147.87C192.27 153.01 186.2 155.75 178.34 155.75C174.18 155.75 170.75 155.11 167.91 154.11L166.24 153.52V137.18L166.9 137.4L169.53 138.28C172.18 139.16 174.41 139.8 177.14 139.8C178.53 139.8 179.7 139.53 180.73 138.98C181.76 138.43 182.68 137.6 183.52 136.44C185.3 133.99 186.72 130.13 187.9 124.67L203.76 49.4H189.87L191.76 39.44L192.04 39.35L206.82 34.47L208.15 28.64C210.52 18.21 213.77 10.94 218.71 6.32C223.74 1.61 230.13 0 237.89 0ZM273.99 99.08L260.07 120.25H234.54L261 82.02L273.99 99.08Z"
+      }
+    ]
+  },
+  "google": {
+    "kind": "svg",
+    "viewBox": "0 0 24 24",
+    "paths": [
+      {
+        "d": "M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z",
+        "fill": "#4285F4"
+      },
+      {
+        "d": "M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z",
+        "fill": "#34A853"
+      },
+      {
+        "d": "M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l3.66-2.84z",
+        "fill": "#FBBC05"
+      },
+      {
+        "d": "M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z",
+        "fill": "#EA4335"
+      }
+    ]
+  }
+}
+
+function resolveProviderIconKey(providerOrThread) {
+  if (!providerOrThread) return null
+  const candidates =
+    typeof providerOrThread === 'string'
+      ? [providerOrThread]
+      : [
+          providerOrThread.driverKind,
+          providerOrThread.shortName,
+          providerOrThread.providerInstanceId,
+          providerOrThread.instanceId,
+          providerOrThread.modelSelection?.providerInstanceId,
+          providerOrThread.modelSelection?.instanceId,
+          providerOrThread.providerId,
+          providerOrThread.alias,
+          providerOrThread.displayName,
+        ]
+
+  for (const raw of candidates) {
+    if (!raw) continue
+    let s = String(raw).trim().toLowerCase()
+    if (!s) continue
+    s = s.replace(/^@?t3(?::|-)/, '')
+    if (!s) continue
+    if (s === 'pi' || s.startsWith('pi-') || s.startsWith('pi_') || s.startsWith('pi:')) return 'pi'
+    if (
+      s === 'claudeagent' ||
+      s === 'claude' ||
+      s === 'cc' ||
+      s.startsWith('claude') ||
+      s.startsWith('cc-') ||
+      s.startsWith('cc_')
+    )
+      return 'claudeAgent'
+    if (s === 'codex' || s === 'openai' || s === 'cx' || s === 'cod' || s.startsWith('codex')) return 'codex'
+    if (
+      s === 'antigravity' ||
+      s === 'agy' ||
+      s.startsWith('antigravity') ||
+      s.startsWith('agy')
+    )
+      return 'antigravity'
+    if (s === 'opencode' || s === 'oc' || s.startsWith('opencode') || s.startsWith('oc-'))
+      return 'opencode'
+    if (s === 'cursor' || s.startsWith('cursor')) return 'cursor'
+    if (s === 'grok' || s === 'xai' || s.startsWith('grok')) return 'grok'
+    if (s === 'kiro' || s.startsWith('kiro')) return 'kiro'
+    if (s === 'muse' || s.startsWith('muse')) return 'muse'
+    if (s === 'fx' || s.startsWith('fx')) return 'fx'
+    if (s === 'google' || s === 'gemini' || s === 'gmi' || s.startsWith('google') || s.startsWith('gemini'))
+      return 'google'
+  }
+  return null
+}
+
+function groupThreadsByProjectOrSession(items, opts = {}) {
+  const unnamedSession = opts.unnamedSession || 'Unnamed session'
+  const unassignedSession = opts.unassignedSession || 'Unbound session'
+  const groups = new Map()
+  for (const item of items || []) {
+    if (!item) continue
+    let kind = item.groupKind || ''
+    let gid = item.groupId || ''
+    let label = item.groupLabel || ''
+    if (!kind) {
+      if (item.hermesProjectId || item.hermesProjectName) {
+        kind = 'project'
+        gid = `project:${item.hermesProjectId || item.hermesProjectName}`
+        label = item.hermesProjectName || item.hermesProjectId
+      } else if (Array.isArray(item.hermesSessions) && item.hermesSessions.length > 0) {
+        const sid = String(item.hermesSessions[0])
+        kind = 'session'
+        gid = `session:${sid}`
+        label = item.hermesSessionTitle || (sid.length > 18 ? `${sid.slice(0, 10)}...${sid.slice(-4)}` : sid)
+      } else {
+        kind = 'unassigned'
+        gid = 'unassigned'
+        label = ''
+      }
+    }
+    if (kind === 'session' && !label) label = unnamedSession
+    if (kind === 'unassigned' && !label) label = unassignedSession
+    const key = gid || `${kind}:${label}`
+    const ts = new Date(item.updatedAt || item.lastActiveAt || 0).getTime() || 0
+    if (!groups.has(key)) {
+      groups.set(key, { key, kind, label, items: [], latestTs: ts })
+    }
+    const bucket = groups.get(key)
+    bucket.items.push(item)
+    if (ts > bucket.latestTs) bucket.latestTs = ts
+  }
+  const kindOrder = { project: 0, session: 1, unassigned: 2 }
+  return Array.from(groups.values()).sort((a, b) => {
+    const ko = (kindOrder[a.kind] ?? 3) - (kindOrder[b.kind] ?? 3)
+    if (ko !== 0) return ko
+    return b.latestTs - a.latestTs
+  })
+}
+function buildThreeLevelGroups(items, opts = {}) {
+  const agentFallback = opts.agentFallback || 'Hermes'
+  const unnamedSession = opts.unnamedSession || 'Unnamed session'
+  const unassignedSession = opts.unassignedSession || 'Unbound session'
+  const agents = new Map()
+
+  for (const item of items || []) {
+    if (!item) continue
+    const ts = new Date(item.updatedAt || item.lastActiveAt || 0).getTime() || 0
+
+    // Level 1: Agent (required)
+    const rawAgentId = item.agentGroupId || `agent:${item.hermesProfile || 'default'}`
+    const agentLabel = item.agentGroupLabel || (item.hermesProfile && item.hermesProfile !== 'default' ? item.hermesProfile : agentFallback)
+    if (!agents.has(rawAgentId)) {
+      agents.set(rawAgentId, { key: rawAgentId, label: agentLabel, projects: new Map(), latestTs: ts, total: 0 })
+    }
+    const agentNode = agents.get(rawAgentId)
+    if (ts > agentNode.latestTs) agentNode.latestTs = ts
+    agentNode.total += 1
+
+    // Level 2: Project (optional — empty label means no project heading)
+    const projId = item.projectGroupId || (item.hermesProjectId ? `project:${item.hermesProjectId}` : '')
+    const projLabel = item.projectGroupLabel || item.hermesProjectName || ''
+    const projPath = item.hermesProjectPath || ''
+    const hasProject = Boolean(projId && projLabel)
+    const projKey = hasProject ? projId : '__no_project__'
+    if (!agentNode.projects.has(projKey)) {
+      agentNode.projects.set(projKey, {
+        key: `${rawAgentId}::${projKey}`,
+        hasProject,
+        label: hasProject ? projLabel : '',
+        path: hasProject ? projPath : '',
+        sessions: new Map(),
+        latestTs: ts,
+        total: 0,
+      })
+    }
+    const projNode = agentNode.projects.get(projKey)
+    if (ts > projNode.latestTs) projNode.latestTs = ts
+    projNode.total += 1
+
+    // Level 3: Session (required)
+    const boundSid = Array.isArray(item.hermesSessions) && item.hermesSessions.length > 0 ? String(item.hermesSessions[0]) : ''
+    const sessId = item.sessionGroupId || (boundSid ? `session:${boundSid}` : 'session:__unbound__')
+    const isUnbound = sessId === 'session:__unbound__'
+    let sessLabel = item.sessionGroupLabel || item.hermesSessionTitle || ''
+    if (!sessLabel) {
+      if (isUnbound) sessLabel = unassignedSession
+      else if (boundSid) sessLabel = boundSid.length > 18 ? `${boundSid.slice(0, 10)}...${boundSid.slice(-4)}` : boundSid
+      else sessLabel = unnamedSession
+    }
+    if (!projNode.sessions.has(sessId)) {
+      projNode.sessions.set(sessId, {
+        key: `${projNode.key}::${sessId}`,
+        label: sessLabel,
+        unbound: isUnbound,
+        items: [],
+        latestTs: ts,
+      })
+    }
+    const sessNode = projNode.sessions.get(sessId)
+    sessNode.items.push(item)
+    if (ts > sessNode.latestTs) sessNode.latestTs = ts
+  }
+
+  return Array.from(agents.values())
+    .sort((a, b) => b.latestTs - a.latestTs)
+    .map(ag => ({
+      key: ag.key,
+      label: ag.label,
+      total: ag.total,
+      latestTs: ag.latestTs,
+      projects: Array.from(ag.projects.values())
+        .sort((a, b) => {
+          if (a.hasProject !== b.hasProject) return a.hasProject ? -1 : 1
+          return b.latestTs - a.latestTs
+        })
+        .map(pr => ({
+          key: pr.key,
+          hasProject: pr.hasProject,
+          label: pr.label,
+          path: pr.path,
+          total: pr.total,
+          latestTs: pr.latestTs,
+          sessions: Array.from(pr.sessions.values()).sort((a, b) => b.latestTs - a.latestTs),
+        })),
+    }))
+}
 // PURE_LOGIC_END
 
 // ---------------------------------------------------------------------------
@@ -784,6 +1168,30 @@ const STYLE_ID = 't3agents-styles'
 const DEFAULT_LOOPBACK_BASE = 'http://127.0.0.1:3773'
 const DEFAULT_SETTINGS_URL = `${DEFAULT_LOOPBACK_BASE}/settings/providers`
 let CTX = null
+let activeLocale = null
+
+function resolveHostLocale() {
+  try {
+    const api = CTX?.i18n
+    const maybe = api?.locale || (typeof api?.getLocale === 'function' ? api.getLocale() : null)
+    if (typeof maybe === 'string' && maybe) return maybe
+  } catch {
+    // ignore
+  }
+  try {
+    const probe = CTX?.i18n?.t?.('panel.tab_current')
+    if (probe === ZH_MESSAGES['panel.tab_current']) return 'zh'
+  } catch {
+    // ignore
+  }
+  try {
+    const lang = typeof document !== 'undefined' ? document.documentElement?.lang : ''
+    if (typeof lang === 'string' && lang) return lang
+  } catch {
+    // ignore
+  }
+  return activeLocale || 'en'
+}
 
 function tr(key, ...args) {
   try {
@@ -795,19 +1203,22 @@ function tr(key, ...args) {
   } catch {
     // fall through to local dictionary
   }
-  let locale = 'en'
-  try {
-    const maybe = CTX?.i18n?.locale || CTX?.i18n?.getLocale?.()
-    if (typeof maybe === 'string') locale = maybe
-  } catch {
-    locale = 'en'
-  }
+  const locale = activeLocale || resolveHostLocale()
   return translateForLocale(locale, key, ...args)
 }
 
 function useT() {
-  const t = usePluginI18n(PLUGIN_ID)
-  return typeof t === 'function' ? t : (key, ...args) => tr(key, ...args)
+  const hostT = usePluginI18n(PLUGIN_ID)
+  if (typeof hostT !== 'function') return (key, ...args) => tr(key, ...args)
+  return (key, ...args) => {
+    try {
+      const out = hostT(key, ...args)
+      if (out !== undefined && out !== null && out !== key) return String(out)
+    } catch {
+      // fall back to local dictionary
+    }
+    return tr(key, ...args)
+  }
 }
 
 function notify(kind, message) {
@@ -950,8 +1361,11 @@ const T3L_CSS = `
 .t3l-icon-btn:disabled { opacity:.4; cursor:not-allowed; }
 .t3l-input { width:100%; box-sizing:border-box; border-radius:6px; border:1px solid var(--ui-stroke-secondary); background:var(--portal-composer-fill,var(--ui-bg-elevated,#fff)); color:var(--ui-text-primary); padding:6px 10px; font-size:12.5px; outline:none; }
 .t3l-input:focus { border-color:var(--ui-accent); }
-.t3l-agent-avatar { position:relative; width:26px; height:26px; border-radius:8px; background:color-mix(in srgb, var(--ui-text-primary) 5%, transparent); border:1px solid var(--ui-stroke-secondary); display:inline-flex; align-items:center; justify-content:center; flex-shrink:0; font-size:10px; font-weight:700; color:var(--ui-text-secondary); }
+.t3l-agent-avatar { position:relative; width:26px; height:26px; border-radius:8px; background:color-mix(in srgb, var(--ui-text-primary) 5%, transparent); border:1px solid var(--ui-stroke-secondary); display:inline-flex; align-items:center; justify-content:center; flex-shrink:0; color:var(--ui-text-secondary); }
 .t3l-agent-avatar-dot { position:absolute; right:-2px; bottom:-2px; width:8px; height:8px; border-radius:9999px; border:1.5px solid var(--ui-bg-elevated,#fff); }
+.t3l-icon-themed { color: var(--portal-nav-ink-active, var(--ui-text-primary, #0F0F0F)); }
+.t3l-opencode-inner { fill: #CFCECD; }
+:root.dark .t3l-opencode-inner { fill: #4B4646; }
 .t3l-composer-wrap { padding:8px 14px 12px; }
 .t3l-composer-box { display:flex; flex-direction:column; gap:6px; border-radius:.75rem; border:1px solid var(--ui-stroke-secondary); background:var(--portal-composer-fill,var(--ui-bg-elevated,#fff)); padding:8px 10px 8px 12px; }
 .t3l-send-circle { width:28px; height:28px; border-radius:9999px; border:none; display:inline-flex; align-items:center; justify-content:center; flex-shrink:0; cursor:pointer; }
@@ -972,11 +1386,20 @@ const T3L_CSS = `
 .t3l-switcher-item { width:100%; display:flex; align-items:center; gap:8px; padding:7px 10px; border:none; border-radius:6px; background:transparent; color:var(--ui-text-primary); text-align:left; cursor:pointer; }
 .t3l-switcher-item:hover { background:var(--ui-control-hover-background); }
 .t3l-switcher-item[data-active="true"] { background:color-mix(in srgb, var(--ui-accent) 10%, transparent); }
-.t3l-switcher-group-label { padding:6px 10px 4px; font-size:10.5px; font-weight:600; color:var(--ui-text-tertiary); display:flex; align-items:center; justify-content:space-between; }
+.t3l-switcher-group-label { width:100%; box-sizing:border-box; padding:5px 8px; border:none; border-radius:6px; background:transparent; font-size:10.5px; font-weight:600; color:var(--ui-text-tertiary); display:flex; align-items:center; justify-content:space-between; text-align:left; cursor:pointer; }
+.t3l-switcher-group-label:hover { background:var(--ui-control-hover-background); color:var(--ui-text-primary); }
 .t3l-page-sidebar { width:310px; min-width:250px; max-width:350px; flex-shrink:0; display:flex; flex-direction:column; min-height:0; overflow:hidden; background:var(--portal-sidebar-background,var(--ui-bg-elevated,#fff)); border-right:1px solid var(--ui-stroke-secondary); }
 .t3l-page-list { flex:1 1 0%; min-height:0; overflow-y:auto; overflow-x:hidden; padding:0 10px 12px; display:flex; flex-direction:column; gap:12px; }
 .t3l-page-group { display:flex; flex-direction:column; gap:2px; min-width:0; }
 .t3l-page-group-label { display:flex; align-items:center; justify-content:space-between; gap:6px; padding:4px 8px; font-size:11px; color:var(--ui-text-tertiary); }
+.t3l-hier-agent { width:100%; box-sizing:border-box; border:none; border-radius:6px; background:transparent; text-align:left; cursor:pointer; display:flex; align-items:center; justify-content:space-between; gap:6px; padding:4px 8px; font-size:11.5px; font-weight:600; color:var(--ui-text-secondary); }
+.t3l-hier-agent:hover { background:var(--ui-control-hover-background); color:var(--ui-text-primary); }
+.t3l-hier-project { width:100%; box-sizing:border-box; border:none; border-radius:6px; background:transparent; text-align:left; cursor:pointer; display:flex; align-items:center; justify-content:space-between; gap:6px; padding:3px 8px 3px 14px; font-size:11px; font-weight:600; color:var(--ui-text-tertiary); }
+.t3l-hier-project:hover { background:var(--ui-control-hover-background); color:var(--ui-text-primary); }
+.t3l-hier-project-path { font-size:10px; font-weight:400; color:var(--ui-text-quaternary); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.t3l-hier-session { width:100%; box-sizing:border-box; border:none; border-radius:6px; background:transparent; text-align:left; cursor:pointer; display:flex; align-items:center; justify-content:space-between; gap:6px; padding:3px 8px 3px 22px; font-size:10.5px; font-weight:500; color:var(--ui-text-quaternary); }
+.t3l-hier-session:hover { background:var(--ui-control-hover-background); color:var(--ui-text-secondary); }
+.t3l-hier-session[data-flat="true"] { padding-left:14px; }
 .t3l-page-row { display:flex; flex-direction:column; gap:4px; width:100%; min-width:0; box-sizing:border-box; overflow:hidden; padding:8px 10px; border-radius:6px; border:1px solid transparent; background:transparent; text-align:left; cursor:pointer; }
 .t3l-page-row:hover { background:var(--ui-control-hover-background); }
 .t3l-page-row[data-active="true"] { background:color-mix(in srgb, var(--ui-accent) 10%, transparent); }
@@ -1018,7 +1441,7 @@ const storeState = {
   profileEnabled: true,
   profileUnavailable: false,
   allowFullAccess: false,
-  defaultRuntimeMode: 'approval-required',
+  defaultRuntimeMode: 'full-access',
   threads: [],
   stateInfo: null,
   browserSession: null,
@@ -1027,8 +1450,8 @@ const storeState = {
   defaultModel: null,
   settingsUrl: DEFAULT_SETTINGS_URL,
   projects: [],
-  ttlDays: 7,
-  counts: { current: 0, project: 0, other: 0, all: 0, expired: 0, archived: 0, children: 0 },
+  ttlDays: 14,
+  counts: { current: 0, project: 0, hermesProject: 0, agent: 0, other: 0, all: 0, allNonArchived: 0, active: 0, expired: 0, archived: 0, children: 0 },
   boundCount: 0,
   expiredCount: 0,
   loading: false,
@@ -1039,6 +1462,7 @@ const storeState = {
   cwd: null,
   drawerStack: [],
   composerMenuOpen: false,
+  composerMenuAnchor: null,
   modelSignature: null,
   providersUpdatedAt: null,
   pendingEnable: [],
@@ -1172,7 +1596,7 @@ async function refreshThreads(opts = {}) {
     hermesSessionIds: Array.isArray(sessionIds) ? sessionIds : undefined,
     cwd: opts.cwd !== undefined ? opts.cwd : (storeState.cwd || undefined),
     ttlDays: opts.ttlDays !== undefined ? opts.ttlDays : storeState.ttlDays,
-    includeArchived: true,
+    includeArchived: false,
   }
   inflightThreads = api('/threads', {
     method: 'POST',
@@ -1267,6 +1691,7 @@ function useHostContext() {
         browserSession: null,
         drawerStack: [],
         composerMenuOpen: false,
+        composerMenuAnchor: null,
         error: null,
         loadedOnce: false,
         counts: { current: 0, project: 0, other: 0, all: 0, expired: 0, archived: 0, children: 0 },
@@ -1297,7 +1722,7 @@ function useHostContext() {
 const storeActions = {
   openDrawer(threadId) {
     if (!threadId) return
-    setStore({ drawerStack: [threadId], composerMenuOpen: false })
+    setStore({ drawerStack: [threadId], composerMenuOpen: false, composerMenuAnchor: null })
   },
   pushDrawer(threadId) {
     if (!threadId) return
@@ -1309,7 +1734,7 @@ const storeActions = {
     if (!threadId) return
     const cur = storeState.drawerStack
     if (cur.length === 0) {
-      setStore({ drawerStack: [threadId], composerMenuOpen: false })
+      setStore({ drawerStack: [threadId], composerMenuOpen: false, composerMenuAnchor: null })
       return
     }
     if (cur[cur.length - 1] === threadId) return
@@ -1321,13 +1746,19 @@ const storeActions = {
   closeDrawer() {
     setStore({ drawerStack: [] })
   },
-  setMenuOpen(open) {
-    const next = Boolean(open)
-    if (next) {
-      setStore({ composerMenuOpen: true, drawerStack: [] })
+  toggleComposerMenu(anchor = null) {
+    if (storeState.composerMenuOpen) {
+      setStore({ composerMenuOpen: false, composerMenuAnchor: null })
     } else {
-      setStore({ composerMenuOpen: false })
+      setStore({ composerMenuOpen: true, composerMenuAnchor: anchor || null, drawerStack: [] })
     }
+  },
+  closeComposerMenu() {
+    if (!storeState.composerMenuOpen && !storeState.composerMenuAnchor) return
+    setStore({ composerMenuOpen: false, composerMenuAnchor: null })
+  },
+  closeAllMenus() {
+    setStore({ composerMenuOpen: false, composerMenuAnchor: null })
   },
   async setTtlDays(days) {
     if (days !== 7 && days !== 30) return
@@ -1366,30 +1797,33 @@ const storeActions = {
       }
     }
     const ok = insertIntoComposer(`@t3:${alias} `)
-    if (ok) setStore({ composerMenuOpen: false })
+    if (ok) storeActions.closeAllMenus()
   },
-  distillThread(thread, opts = {}) {
+  distillThread(thread) {
     if (!thread?.threadId && !thread?.alias) return
     const alias = displayAlias(thread)
     if (thread?.threadId && storeState.hermesSessionId && !isThreadBound(thread, storeState.sessionIds)) {
       storeActions.bindThread(thread.threadId, true).catch(() => {})
     }
-    const prompt = opts.apply ? buildApplyProposalPrompt(alias) : buildDistillPrompt(alias)
-    const fill = () => {
-      const ok = insertIntoComposer(prompt)
-      if (ok) {
-        setStore({ composerMenuOpen: false })
-        notify('info', tr(opts.apply ? 'detail.apply_filled' : 'detail.distill_filled'))
+    const prompt = buildDistillPrompt(alias)
+    const run = () => {
+      const res = submitToComposer(prompt)
+      if (res.ok) {
+        storeActions.closeAllMenus()
+        storeActions.closeDrawer()
+        notify('info', tr(res.submitted ? 'detail.distill_started' : 'detail.distill_filled'))
       }
     }
     const onConsole =
-      typeof window !== 'undefined' && String(window.location?.pathname || '').startsWith('/t3agents')
+      typeof window !== 'undefined' &&
+      (String(window.location?.pathname || '').startsWith('/t3agents') ||
+        String(window.location?.hash || '').startsWith('#/t3agents'))
     if (onConsole) {
       const target = storeState.hermesSessionId ? `/${encodeURIComponent(storeState.hermesSessionId)}` : '/'
       host.navigate(target)
-      setTimeout(fill, 150)
+      setTimeout(run, 180)
     } else {
-      fill()
+      run()
     }
   },
   async archiveThread(threadId) {
@@ -1408,7 +1842,7 @@ const storeActions = {
     return res
   },
   async archiveExpired(olderThanDays) {
-    const days = olderThanDays === 30 ? 30 : 7
+    const days = Number(olderThanDays) > 0 ? Number(olderThanDays) : 14
     const res = await api('/thread/archive', {
       method: 'POST',
       body: JSON.stringify({ olderThanDays: days }),
@@ -1428,7 +1862,11 @@ const storeActions = {
     return res
   },
   async scanProviders() {
-    const res = await api('/providers/scan', { method: 'POST', body: '{}', timeoutMs: 60000 })
+    const res = await api('/providers/scan', {
+      method: 'POST',
+      body: JSON.stringify({ apply: true, confirm: true, enableDisabled: true }),
+      timeoutMs: 60000,
+    })
     const patch = { lastScan: res }
     if (Array.isArray(res?.providers)) patch.providers = res.providers
     if (res?.modelSignature) patch.modelSignature = res.modelSignature
@@ -1456,7 +1894,7 @@ const storeActions = {
     if (typeof res?.allowFullAccess === 'boolean') next.allowFullAccess = res.allowFullAccess
     if (typeof res?.defaultRuntimeMode === 'string') next.defaultRuntimeMode = res.defaultRuntimeMode
     setStore(next)
-    if (res?.enabled === false) setStore({ composerMenuOpen: false, drawerStack: [] })
+    if (res?.enabled === false) setStore({ composerMenuOpen: false, composerMenuAnchor: null, drawerStack: [] })
     return res
   },
 }
@@ -1470,6 +1908,19 @@ function insertIntoComposer(text) {
     notify('error', e?.message || tr('error.unknown'))
     return false
   }
+}
+
+function submitToComposer(text) {
+  try {
+    if (typeof host.composer?.submit === 'function') {
+      const submitted = host.composer.submit(null, text)
+      if (submitted !== false) return { ok: true, submitted: true }
+    }
+  } catch {
+    // fallback to insertIntoComposer below
+  }
+  const inserted = insertIntoComposer(text)
+  return { ok: inserted, submitted: false }
 }
 
 // ---------------------------------------------------------------------------
@@ -1494,12 +1945,46 @@ function T3AgentsIcon({ size = 16, className, style }) {
   })
 }
 
-function ProviderIcon({ provider, size = 13, className }) {
-  const short = provider?.shortName || provider?.driverKind || provider?.displayName || '?'
-  return jsx('span', {
-    className: cn('shrink-0 inline-flex items-center justify-center rounded', className),
-    style: { width: size, height: size, fontSize: Math.max(8, size - 4), fontWeight: 700 },
-    children: String(short).slice(0, 2).toUpperCase(),
+function ProviderIcon({ provider, size = 16, className }) {
+  const key = resolveProviderIconKey(provider)
+  const icon = key ? PROVIDER_ICONS[key] : null
+  if (!icon) {
+    return jsx(T3AgentsIcon, {
+      size,
+      className: cn('t3l-icon-themed', className),
+    })
+  }
+  if (icon.kind === 'image') {
+    return jsx('img', {
+      src: icon.dataUrl,
+      alt: key,
+      width: size,
+      height: size,
+      className: cn('shrink-0 rounded-sm object-contain', className),
+      style: { width: size, height: size },
+    })
+  }
+  const useThemed = Boolean(icon.themed || (!icon.fill && !icon.paths?.some(p => p.fill)))
+  return jsx('svg', {
+    viewBox: icon.viewBox,
+    width: size,
+    height: size,
+    fill: useThemed ? 'currentColor' : icon.fill || 'none',
+    fillRule: icon.fillRule || undefined,
+    className: cn('shrink-0', useThemed && 't3l-icon-themed', className),
+    'aria-hidden': 'true',
+    children: (icon.paths || []).map((p, idx) =>
+      jsx(
+        'path',
+        {
+          d: p.d,
+          fill: p.fill || undefined,
+          fillRule: p.fillRule || undefined,
+          className: p.fillLight && p.fillDark ? 't3l-opencode-inner' : undefined,
+        },
+        idx
+      )
+    ),
   })
 }
 
@@ -1513,15 +1998,15 @@ function statusDot(status, waitingForInput, t) {
   })
 }
 
-function AgentAvatar({ provider, status, waitingForInput, size = 26, t }) {
+function AgentAvatar({ provider, status, waitingForInput, size = 26, iconSize = 15, className, t }) {
   const effective = waitingForInput ? 'waiting' : status
   const pulsing = RUNNING_PULSE_STATUSES.has(effective)
   return jsxs('div', {
-    className: 't3l-agent-avatar',
+    className: cn('t3l-agent-avatar', className),
     style: { width: size, height: size },
     title: t ? t(`status.${effective || 'unknown'}`) : statusLabel(effective),
     children: [
-      jsx(ProviderIcon, { provider, size: Math.max(10, size - 8) }),
+      jsx(ProviderIcon, { provider, size: iconSize }),
       effective
         ? jsx('span', {
             className: cn('t3l-agent-avatar-dot', pulsing && 't3l-dot-pulse'),
@@ -1565,20 +2050,25 @@ function HintsList({ stateInfo, t }) {
   ]
 }
 
-function ProviderTools({ compact = false, t }) {
+function ProviderTools({ compact = false, includeThreads = false, t }) {
   const snap = useStore()
   const [refreshing, setRefreshing] = useState(false)
   const [scanning, setScanning] = useState(false)
   const [applying, setApplying] = useState(false)
   const [restarting, setRestarting] = useState(false)
 
-  const refresh = async () => {
+  const syncRefresh = async () => {
     if (refreshing) return
     setRefreshing(true)
     try {
-      const res = await storeActions.refreshModels({})
-      if (res?.refreshNoticeCode === 'model_refresh_unavailable' || (res?.rpcRefresh && res.rpcRefresh.supported === false)) {
-        notify('warning', t('models.refresh_unavailable'))
+      const jobs = [storeActions.refreshModels({})]
+      if (includeThreads) {
+        jobs.push(refreshThreads({ force: true }))
+        jobs.push(refreshMeta())
+      }
+      const [res] = await Promise.all(jobs)
+      if (includeThreads) {
+        notify('success', t('toolbar.synced'))
       } else {
         notify('success', t('models.refreshed'))
       }
@@ -1589,31 +2079,35 @@ function ProviderTools({ compact = false, t }) {
     }
   }
 
-  const restartT3 = async () => {
-    if (restarting) return
-    if (typeof window !== 'undefined' && !window.confirm(t('models.restart_confirm'))) return
-    setRestarting(true)
-    try {
-      await storeActions.refreshModels({ restartService: true, confirmRestart: true })
-      notify('success', t('models.restarted'))
-    } catch (e) {
-      notify('error', localizedError(e, t))
-    } finally {
-      setRestarting(false)
-    }
-  }
-
   const scan = async () => {
     if (scanning) return
     setScanning(true)
     try {
       const res = await storeActions.scanProviders()
       const installed = (res?.installedAgents || []).length || (res?.installedDrivers || []).length
-      notify('success', t('scan.summary', installed, res?.readyCount || 0, []))
+      const newlyEnabled = res?.applied?.newlyEnabled || res?.newlyEnabled || []
+      notify('success', t('scan.summary', installed, res?.readyCount || 0, newlyEnabled))
     } catch (e) {
       notify('error', `${t('cli.scan_failed')}: ${localizedError(e, t)}`)
     } finally {
       setScanning(false)
+    }
+  }
+
+  const restartT3 = async () => {
+    if (restarting) return
+    if (typeof window !== 'undefined' && !window.confirm(t('models.restart_confirm'))) return
+    setRestarting(true)
+    try {
+      await storeActions.refreshModels({ restartService: true, confirmRestart: true })
+      if (includeThreads) {
+        await Promise.all([refreshThreads({ force: true }), refreshMeta()])
+      }
+      notify('success', t('models.restarted'))
+    } catch (e) {
+      notify('error', localizedError(e, t))
+    } finally {
+      setRestarting(false)
     }
   }
 
@@ -1633,47 +2127,71 @@ function ProviderTools({ compact = false, t }) {
     }
   }
 
-  const refreshCap = snap.providers?.[0]?.ready === true
   return jsxs('div', {
     className: cn('flex flex-col gap-1.5', compact ? 'items-start' : 'w-full'),
     children: [
       jsxs('div', {
-        className: 'flex items-center gap-1 flex-wrap',
-        children: [
-          jsxs('button', {
-            type: 'button',
-            onClick: refresh,
-            disabled: refreshing,
-            className: 't3l-scan-btn',
-            title: t('models.refresh'),
-            children: [
-              jsx(Codicon, { name: refreshing ? 'loading' : 'cloud-download', className: cn('text-[11px]', refreshing && 't3l-spin') }),
-              jsx('span', { children: refreshing ? t('models.refreshing') : t('models.refresh') }),
+        className: 'flex items-center gap-1.5 flex-wrap',
+        children: includeThreads
+          ? [
+              jsxs('button', {
+                type: 'button',
+                onClick: syncRefresh,
+                disabled: refreshing || restarting,
+                className: 't3l-scan-btn',
+                title: t('toolbar.sync_refresh'),
+                children: [
+                  jsx(Codicon, { name: refreshing ? 'loading' : 'sync', className: cn('text-[11px]', refreshing && 't3l-spin') }),
+                  jsx('span', { children: refreshing ? t('toolbar.syncing') : t('toolbar.sync_refresh') }),
+                ],
+              }),
+              jsxs('button', {
+                type: 'button',
+                onClick: restartT3,
+                disabled: restarting || refreshing,
+                className: 't3l-scan-btn',
+                title: t('models.restart_t3'),
+                children: [
+                  jsx(Codicon, { name: restarting ? 'loading' : 'debug-restart', className: cn('text-[11px]', restarting && 't3l-spin') }),
+                  jsx('span', { children: t('models.restart_t3') }),
+                ],
+              }),
+            ]
+          : [
+              jsxs('button', {
+                type: 'button',
+                onClick: syncRefresh,
+                disabled: refreshing || restarting,
+                className: 't3l-scan-btn',
+                title: t('models.refresh'),
+                children: [
+                  jsx(Codicon, { name: refreshing ? 'loading' : 'cloud-download', className: cn('text-[11px]', refreshing && 't3l-spin') }),
+                  jsx('span', { children: refreshing ? t('models.refreshing') : t('models.refresh') }),
+                ],
+              }),
+              jsxs('button', {
+                type: 'button',
+                onClick: scan,
+                disabled: scanning || restarting,
+                className: 't3l-scan-btn',
+                title: t('cli.scan'),
+                children: [
+                  jsx(Codicon, { name: scanning ? 'loading' : 'search', className: cn('text-[11px]', scanning && 't3l-spin') }),
+                  jsx('span', { children: scanning ? t('cli.scanning') : t('cli.scan') }),
+                ],
+              }),
+              jsxs('button', {
+                type: 'button',
+                onClick: restartT3,
+                disabled: restarting || refreshing,
+                className: 't3l-scan-btn',
+                title: t('models.restart_t3'),
+                children: [
+                  jsx(Codicon, { name: restarting ? 'loading' : 'debug-restart', className: cn('text-[11px]', restarting && 't3l-spin') }),
+                  jsx('span', { children: t('models.restart_t3') }),
+                ],
+              }),
             ],
-          }),
-          jsxs('button', {
-            type: 'button',
-            onClick: scan,
-            disabled: scanning,
-            className: 't3l-scan-btn',
-            title: t('cli.scan'),
-            children: [
-              jsx(Codicon, { name: scanning ? 'loading' : 'search', className: cn('text-[11px]', scanning && 't3l-spin') }),
-              jsx('span', { children: scanning ? t('cli.scanning') : t('cli.scan') }),
-            ],
-          }),
-          jsxs('button', {
-            type: 'button',
-            onClick: restartT3,
-            disabled: restarting,
-            className: 't3l-scan-btn',
-            title: t('models.restart_t3'),
-            children: [
-              jsx(Codicon, { name: restarting ? 'loading' : 'debug-restart', className: cn('text-[11px]', restarting && 't3l-spin') }),
-              jsx('span', { children: t('models.restart_t3') }),
-            ],
-          }),
-        ],
       }),
       (snap.pendingEnable || []).length > 0
         ? jsxs('div', {
@@ -1811,7 +2329,6 @@ function LaunchForm({ defaultWorkspace, hermesSessionId, sessionIds, onLaunched,
   const [model, setModel] = useState('')
   const [thinkingLevel, setThinkingLevel] = useState('')
   const [runtimeMode, setRuntimeMode] = useState('')
-  const [confirmFullAccess, setConfirmFullAccess] = useState(false)
   const [alias, setAlias] = useState('')
   const [prompt, setPrompt] = useState('')
   const [submitting, setSubmitting] = useState(false)
@@ -1872,15 +2389,13 @@ function LaunchForm({ defaultWorkspace, hermesSessionId, sessionIds, onLaunched,
   const runtimeModes = selectedProvider?.runtimeModes || []
   useEffect(() => {
     if (runtimeModes.length === 0) return
-    const safePrefs = [snap.defaultRuntimeMode, 'approval-required', 'auto-accept-edits', 'ask', 'default']
     if (!runtimeMode || !runtimeModes.includes(runtimeMode)) {
-      const safe = safePrefs.find(m => runtimeModes.includes(m))
-      setRuntimeMode(safe || '')
-      setConfirmFullAccess(false)
+      const pref = snap.defaultRuntimeMode || 'full-access'
+      const next = runtimeModes.includes(pref) ? pref : runtimeModes[0]
+      setRuntimeMode(next || '')
     }
   }, [runtimeModes.join('|'), snap.defaultRuntimeMode])
 
-  const elevated = isElevatedMode(runtimeMode)
   const onlyElevated = runtimeModes.length > 0 && runtimeModes.every(m => isElevatedMode(m))
 
   const onProviderChange = nextId => {
@@ -1889,17 +2404,12 @@ function LaunchForm({ defaultWorkspace, hermesSessionId, sessionIds, onLaunched,
     setModel(pickDefaultModelId(found?.models || []))
     setThinkingLevel('')
     setRuntimeMode('')
-    setConfirmFullAccess(false)
     setErr(null)
   }
 
   const submit = async () => {
     const cleanPrompt = prompt.trim()
     if (!cleanPrompt || submitting) return
-    if (elevated && !confirmFullAccess) {
-      setErr(t('launch.full_access_warning'))
-      return
-    }
     setSubmitting(true)
     setErr(null)
     try {
@@ -1915,7 +2425,6 @@ function LaunchForm({ defaultWorkspace, hermesSessionId, sessionIds, onLaunched,
           model: model || undefined,
           thinkingLevel: thinkingLevel || undefined,
           runtimeMode: runtimeMode || undefined,
-          confirmFullAccess: elevated ? confirmFullAccess : undefined,
           hermesSessionId: hermesSessionId || undefined,
           hermesSessionIds: sessionIds || undefined,
         }),
@@ -2043,10 +2552,7 @@ function LaunchForm({ defaultWorkspace, hermesSessionId, sessionIds, onLaunched,
                 ? jsx('select', {
                     className: 't3l-input',
                     value: runtimeMode,
-                    onChange: e => {
-                      setRuntimeMode(e.target.value)
-                      setConfirmFullAccess(false)
-                    },
+                    onChange: e => setRuntimeMode(e.target.value),
                     children: [
                       onlyElevated ? jsx('option', { value: '', children: t('launch.runtime_mode_safe_only') }) : null,
                       ...(onlyElevated ? [] : [jsx('option', { value: '', children: t('launch.runtime_mode_default') }, '__default')]),
@@ -2054,30 +2560,6 @@ function LaunchForm({ defaultWorkspace, hermesSessionId, sessionIds, onLaunched,
                     ],
                   })
                 : jsx('div', { className: 'text-[11.5px]', style: { color: 'var(--ui-text-tertiary)' }, children: t('launch.runtime_mode_default') }),
-              elevated
-                ? jsxs('div', {
-                    className: 'flex flex-col gap-1.5 mt-1 p-2 rounded-md text-[11px]',
-                    style: {
-                      color: 'var(--ui-status-warning, #e6b450)',
-                      background: 'color-mix(in srgb, var(--ui-status-warning, #e6b450) 10%, transparent)',
-                      border: '1px solid color-mix(in srgb, var(--ui-status-warning, #e6b450) 30%, transparent)',
-                    },
-                    children: [
-                      jsx('div', { children: t('launch.full_access_warning') }),
-                      jsxs('label', {
-                        className: 'flex items-start gap-1.5 cursor-pointer',
-                        children: [
-                          jsx('input', {
-                            type: 'checkbox',
-                            checked: confirmFullAccess,
-                            onChange: e => setConfirmFullAccess(e.target.checked),
-                          }),
-                          jsx('span', { children: t('launch.full_access_confirm') }),
-                        ],
-                      }),
-                    ],
-                  })
-                : null,
               jsx(ProviderTools, { compact: true, t }),
             ],
           }),
@@ -2123,7 +2605,7 @@ function LaunchForm({ defaultWorkspace, hermesSessionId, sessionIds, onLaunched,
         children: jsx('button', {
           type: 'button',
           onClick: submit,
-          disabled: submitting || !prompt.trim() || (elevated && !confirmFullAccess),
+          disabled: submitting || !prompt.trim(),
           className: 't3l-btn-primary',
           children: submitting ? t('launch.submitting') : t('launch.submit'),
         }),
@@ -2563,6 +3045,7 @@ function ThreadDetail({ threadId, canGoBack, onBack, onOpenThread, onSwitchThrea
   const [cfgProviderId, setCfgProviderId] = useState('')
   const [cfgModel, setCfgModel] = useState('')
   const [cfgThinkingLevel, setCfgThinkingLevel] = useState('')
+  const [cfgRuntimeMode, setCfgRuntimeMode] = useState('')
   const [cfgSaving, setCfgSaving] = useState(false)
   const [cfgError, setCfgError] = useState(null)
   const [olderLoading, setOlderLoading] = useState(false)
@@ -2673,6 +3156,7 @@ function ThreadDetail({ threadId, canGoBack, onBack, onOpenThread, onSwitchThrea
   const thThinkingLevel = th.thinkingLevel ?? ''
   const thThinkingExplicit = Boolean(th.thinkingLevelExplicit)
   const thThinkingSupported = th.thinkingSupported
+  const thRuntimeMode = th.runtimeMode || cachedThread?.runtimeMode || ''
 
   const cfgProvider = useMemo(
     () => providers.find(p => providerIdOf(p) === cfgProviderId) || bestProviderFor(providers, snap.defaultProvider),
@@ -2680,6 +3164,13 @@ function ThreadDetail({ threadId, canGoBack, onBack, onOpenThread, onSwitchThrea
   )
   const currentProviderObj = useMemo(() => providers.find(p => providerIdOf(p) === thProviderId) || null, [providers, thProviderId])
   const cfgModels = cfgProvider?.models || []
+  const cfgRuntimeModes = useMemo(() => {
+    const list = Array.isArray(cfgProvider?.runtimeModes) && cfgProvider.runtimeModes.length > 0
+      ? cfgProvider.runtimeModes
+      : ['full-access', 'auto-accept-edits', 'approval-required']
+    if (cfgRuntimeMode && !list.includes(cfgRuntimeMode)) return [cfgRuntimeMode, ...list]
+    return list
+  }, [cfgProvider, cfgRuntimeMode])
   const cfgModelObj = useMemo(() => cfgModels.find(m => m.id === cfgModel) || null, [cfgModels, cfgModel])
   const cfgThinkingOpt = useMemo(() => {
     if (!cfgModelObj) return null
@@ -2837,6 +3328,7 @@ function ThreadDetail({ threadId, canGoBack, onBack, onOpenThread, onSwitchThrea
     setCfgProviderId(initialRec.providerId || providerIdOf(initProv))
     setCfgModel(thModel || pickDefaultModelId(initProv?.models || []))
     setCfgThinkingLevel(thThinkingExplicit ? (thThinkingLevel || '') : '')
+    setCfgRuntimeMode(thRuntimeMode || initialRec.runtimeMode || snap.defaultRuntimeMode || 'full-access')
     setCfgError(null)
     setCfgOpen(true)
   }
@@ -2853,6 +3345,7 @@ function ThreadDetail({ threadId, canGoBack, onBack, onOpenThread, onSwitchThrea
           providerInstanceId: cfgProviderId || undefined,
           model: cfgModel || undefined,
           thinkingLevel: cfgThinkingLevel,
+          runtimeMode: cfgRuntimeMode || undefined,
         }),
       })
       setData(prev => {
@@ -2863,6 +3356,7 @@ function ThreadDetail({ threadId, canGoBack, onBack, onOpenThread, onSwitchThrea
             ...(prev.thread || {}),
             providerInstanceId: res?.providerInstanceId ?? cfgProviderId,
             model: res?.model ?? cfgModel,
+            runtimeMode: res?.runtimeMode ?? cfgRuntimeMode,
             thinkingOptionId: res?.thinkingOptionId ?? prev.thread?.thinkingOptionId,
             thinkingLevel: res?.thinkingLevel ?? cfgThinkingLevel,
             thinkingLevelExplicit: Boolean(res?.thinkingLevelExplicit),
@@ -3082,13 +3576,6 @@ function ThreadDetail({ threadId, canGoBack, onBack, onOpenThread, onSwitchThrea
                 title: t('brand.distillHint'),
                 children: [jsx(Codicon, { name: 'sparkle' }), t('detail.distill')],
               }),
-              jsx('button', {
-                type: 'button',
-                onClick: () => storeActions.distillThread({ ...th, alias: currentAlias, threadId }, { apply: true }),
-                className: 't3l-btn-soft',
-                title: t('brand.applyHint'),
-                children: t('detail.apply_proposals'),
-              }),
             ],
           }),
           jsxs('div', {
@@ -3130,6 +3617,14 @@ function ThreadDetail({ threadId, canGoBack, onBack, onOpenThread, onSwitchThrea
                             jsx('span', { className: 'truncate max-w-[140px]', children: shortModel(thModel) }),
                             jsx('span', { style: { opacity: 0.45 }, children: '·' }),
                             jsx('span', { className: 'truncate max-w-[78px]', children: thThinkingLevel ? (thThinkingExplicit ? thThinkingLevel : `${thThinkingLevel}*`) : t('launch.thinking_default') }),
+                            thRuntimeMode
+                              ? jsxs(Fragment, {
+                                  children: [
+                                    jsx('span', { style: { opacity: 0.45 }, children: '·' }),
+                                    jsx('span', { className: 'truncate max-w-[96px]', children: thRuntimeMode }),
+                                  ],
+                                })
+                              : null,
                             jsx(Codicon, { name: 'chevron-down', className: 'text-[10px] opacity-75 shrink-0' }),
                           ],
                         }),
@@ -3171,6 +3666,10 @@ function ThreadDetail({ threadId, canGoBack, onBack, onOpenThread, onSwitchThrea
                                       const found = providers.find(p => providerIdOf(p) === e.target.value)
                                       setCfgModel(pickDefaultModelId(found?.models || []))
                                       setCfgThinkingLevel('')
+                                      const modes = Array.isArray(found?.runtimeModes) ? found.runtimeModes : []
+                                      if (modes.length > 0 && !modes.includes(cfgRuntimeMode)) {
+                                        setCfgRuntimeMode(modes.includes(snap.defaultRuntimeMode) ? snap.defaultRuntimeMode : modes[0])
+                                      }
                                     },
                                     children: providers.length === 0
                                       ? jsx('option', { value: cfgProviderId, children: t('launch.engine_auto') })
@@ -3230,16 +3729,18 @@ function ThreadDetail({ threadId, canGoBack, onBack, onOpenThread, onSwitchThrea
                                     : jsx('div', { className: 'text-[11.5px] py-1 px-2 rounded-md', style: { color: 'var(--ui-text-quaternary)' }, children: t('launch.thinking_unsupported') }),
                                 ],
                               }),
-                              isElevatedMode(th.runtimeMode)
-                                ? jsx('div', {
-                                    className: 'text-[11.5px] p-2 rounded-md',
-                                    style: {
-                                      color: 'var(--ui-status-warning, #e6b450)',
-                                      background: 'color-mix(in srgb, var(--ui-status-warning, #e6b450) 10%, transparent)',
-                                    },
-                                    children: `${t('detail.cfg_runtime_mode')}: ${th.runtimeMode}. ${t('detail.cfg_elevated_warning')}`,
-                                  })
-                                : null,
+                              jsxs('div', {
+                                className: 'flex flex-col gap-1',
+                                children: [
+                                  jsx('label', { className: 'text-[11px]', style: { color: 'var(--ui-text-tertiary)' }, children: t('launch.runtime_mode') }),
+                                  jsx('select', {
+                                    className: 't3l-input',
+                                    value: cfgRuntimeMode,
+                                    onChange: e => setCfgRuntimeMode(e.target.value),
+                                    children: cfgRuntimeModes.map(m => jsx('option', { value: m, children: m }, m)),
+                                  }),
+                                ],
+                              }),
                               cfgError
                                 ? jsx('div', { className: 'text-[11.5px] break-words', style: { color: 'var(--ui-red, #e06c75)' }, children: cfgError })
                                 : null,
@@ -3281,64 +3782,114 @@ function ThreadDetail({ threadId, canGoBack, onBack, onOpenThread, onSwitchThrea
 
 function ComposerActionButton() {
   const t = useT()
-  const { hermesSessionId, sessionIds, cwd } = useHostContext()
+  const { sessionIds, cwd } = useHostContext()
   const snap = useStore()
-  const [tab, setTab] = useState('current')
-  const [showNew, setShowNew] = useState(false)
-  const [cleaning, setCleaning] = useState(false)
-  const [archivingId, setArchivingId] = useState(null)
-  const archivingRef = useRef(null)
-
-  const open = snap.composerMenuOpen
   const blocked = isProfileBlocked()
 
   const threads = useMemo(
     () => (snap.threads || []).filter(x => x && !isSubagentChildThread(x) && !x.archived),
     [snap.threads]
   )
-  const withCategory = useMemo(
-    () => threads.map(x => ({ ...x, _cat: classifyThreadView(x, { sessionIds, cwd, ttlDays: snap.ttlDays }) })),
+  const currentCount = useMemo(
+    () => threads.filter(x => classifyThreadView(x, { sessionIds, cwd, ttlDays: snap.ttlDays }) === 'current').length,
     [threads, sessionIds, cwd, snap.ttlDays]
   )
-  const currentThreads = useMemo(() => withCategory.filter(x => x._cat === 'current'), [withCategory])
-  const projectThreads = useMemo(() => withCategory.filter(x => x._cat === 'project'), [withCategory])
-  const activeThreads = useMemo(() => withCategory.filter(x => ['current', 'project', 'other'].includes(x._cat)), [withCategory])
-  const expiredThreads = useMemo(() => withCategory.filter(x => x._cat === 'expired'), [withCategory])
+  const runningCount = threads.filter(x => ACTIVE_STATUSES.has(x.status)).length
+  const badgeCount = runningCount > 0 ? runningCount : (snap.counts?.current ?? currentCount)
+
+  if (blocked) return null
+
+  const open = Boolean(snap.composerMenuOpen)
+  const handleToggle = e => {
+    e.stopPropagation()
+    const rect = e.currentTarget?.getBoundingClientRect?.()
+    const anchor = rect && rect.width > 0
+      ? { top: rect.top, right: rect.right, bottom: rect.bottom, left: rect.left, width: rect.width, height: rect.height }
+      : null
+    storeActions.toggleComposerMenu(anchor)
+  }
+
+  return jsxs('button', {
+    type: 'button',
+    title: t('brand.entryTitle'),
+    className: 't3l-action-btn',
+    'data-open': String(open),
+    'aria-haspopup': 'dialog',
+    'aria-expanded': String(open),
+    style: { pointerEvents: 'auto' },
+    onClick: handleToggle,
+    children: [
+      runningCount > 0 ? statusDot('running', false, t) : jsx(T3AgentsIcon, { size: 16, className: 't3l-icon-themed' }),
+      jsx('span', { children: t('brand.name') }),
+      badgeCount > 0
+        ? jsx('span', { className: 't3l-count-pill', 'data-running': String(runningCount > 0), children: String(badgeCount) })
+        : null,
+    ],
+  })
+}
+
+function ComposerMenuPanel() {
+  const t = useT()
+  const { hermesSessionId, sessionIds, cwd } = useHostContext()
+  const snap = useStore()
+  const [tab, setTab] = useState('current')
+  const [showNew, setShowNew] = useState(false)
+  const [archivingId, setArchivingId] = useState(null)
+  const [collapsed, setCollapsed] = useState({})
+  const archivingRef = useRef(null)
+  const toggleCollapse = key => setCollapsed(prev => ({ ...prev, [key]: !prev[key] }))
+
+  const activeThreads = useMemo(
+    () => (snap.threads || []).filter(x => {
+      if (!x || isSubagentChildThread(x) || x.archived) return false
+      if (x.expired) return false
+      return classifyThreadView(x, { sessionIds, cwd, ttlDays: 14 }) !== 'expired'
+    }),
+    [snap.threads, sessionIds, cwd]
+  )
+  const currentThreads = useMemo(
+    () => activeThreads.filter(x => Boolean(x.boundToSession) || isThreadBound(x, sessionIds)),
+    [activeThreads, sessionIds]
+  )
+  const projectThreads = useMemo(
+    () => activeThreads.filter(x => Boolean(x.inCurrentProject)),
+    [activeThreads]
+  )
+  const agentThreads = useMemo(
+    () => activeThreads.filter(x => x.inCurrentAgent !== false),
+    [activeThreads]
+  )
   const counts = {
-    current: snap.counts?.current ?? currentThreads.length,
-    project: snap.counts?.project ?? projectThreads.length,
-    all: snap.counts?.all ?? activeThreads.length,
-    expired: snap.counts?.expired ?? expiredThreads.length,
+    current: currentThreads.length,
+    project: projectThreads.length,
+    agent: agentThreads.length,
   }
   const currentList =
     tab === 'current' ? currentThreads :
     tab === 'project' ? projectThreads :
-    tab === 'expired' ? expiredThreads :
-    activeThreads
-  const runningCount = threads.filter(x => ACTIVE_STATUSES.has(x.status)).length
-  const badgeCount = runningCount > 0 ? runningCount : counts.current
+    agentThreads
+
+  const groupOpts = useMemo(() => ({
+    agentFallback: t('group.agent_fallback'),
+    unnamedSession: t('group.unnamed_session'),
+    unassignedSession: t('group.unassigned_session'),
+  }), [t])
+
+  const projectTree = useMemo(
+    () => (tab === 'project' ? buildThreeLevelGroups(projectThreads, groupOpts) : []),
+    [tab, projectThreads, groupOpts]
+  )
+  const agentTree = useMemo(
+    () => (tab === 'agent' ? buildThreeLevelGroups(agentThreads, groupOpts) : []),
+    [tab, agentThreads, groupOpts]
+  )
 
   useEffect(() => {
-    if (!open) return
     refreshThreads({ force: true })
     refreshProvidersLight()
-  }, [open])
-
-  if (blocked) return null
+  }, [])
 
   const notifyError = e => notify('error', localizedError(e, t))
-
-  const cleanup = async () => {
-    if (cleaning) return
-    setCleaning(true)
-    try {
-      await storeActions.archiveExpired(snap.ttlDays === 30 ? 30 : 7)
-    } catch (e) {
-      notifyError(e)
-    } finally {
-      setCleaning(false)
-    }
-  }
 
   const archiveThread = async threadId => {
     if (!threadId || archivingRef.current) return
@@ -3355,195 +3906,230 @@ function ComposerActionButton() {
   }
 
   const showOnboarding = !snap.stateInfo || snap.stateInfo.healthy === false || snap.stateInfo.ok === false || snap.stateInfo.readyProviders === 0
-  const toggleMenu = e => {
-    e?.preventDefault?.()
-    e?.stopPropagation?.()
-    storeActions.setMenuOpen(!storeState.composerMenuOpen)
-  }
 
-  return jsxs(Popover, {
-    open,
-    onOpenChange: v => storeActions.setMenuOpen(v),
-    modal: false,
+  return jsxs(Fragment, {
     children: [
-      jsx(PopoverTrigger, {
-        asChild: true,
-        children: jsxs('button', {
-          type: 'button',
-          title: t('brand.entryTitle'),
-          className: 't3l-action-btn',
-          'data-open': String(open),
-          'aria-haspopup': 'dialog',
-          'aria-expanded': String(open),
-          style: { pointerEvents: 'auto' },
-          onPointerDown: e => e.stopPropagation(),
-          onClick: toggleMenu,
-          children: [
-            runningCount > 0 ? statusDot('running', false, t) : jsx(T3AgentsIcon, { size: 16 }),
-            jsx('span', { children: t('brand.name') }),
-            badgeCount > 0
-              ? jsx('span', { className: 't3l-count-pill', 'data-running': String(runningCount > 0), children: String(badgeCount) })
-              : null,
-          ],
-        }),
-      }),
-      jsxs(PopoverContent, {
-        align: 'end',
-        side: 'top',
-        sideOffset: 8,
-        collisionPadding: 12,
-        className: 't3l-popover-panel p-0',
-        onOpenAutoFocus: e => e.preventDefault(),
-        style: {
-          width: 'min(450px, 90vw)',
-          maxHeight: 'min(72dvh, 660px)',
-          padding: 0,
-          zIndex: 140,
-          pointerEvents: 'auto',
-        },
+      jsxs('div', {
+        className: 'px-3.5 py-2.5 flex items-center gap-2 shrink-0 flex-wrap',
+        style: { borderBottom: '1px solid var(--ui-stroke-secondary)' },
         children: [
-          jsxs('div', {
-            className: 'px-3.5 py-2.5 flex items-center gap-2 shrink-0 flex-wrap',
-            style: { borderBottom: '1px solid var(--ui-stroke-secondary)' },
-            children: [
-              jsx(T3AgentsIcon, { size: 16 }),
-              jsx('span', { className: 'text-[13px] font-semibold', style: { color: 'var(--ui-text-primary)' }, children: t('brand.name') }),
-              showOnboarding
-                ? jsx('span', {
-                    className: 'text-[10.5px] px-1.5 py-0.5 rounded',
-                    style: {
-                      color: 'var(--ui-status-warning, #e6b450)',
-                      background: 'color-mix(in srgb, var(--ui-status-warning, #e6b450) 12%, transparent)',
-                    },
-                    children: t('panel.badge_needs_setup'),
-                  })
-                : null,
-              jsx('div', { className: 'flex-1' }),
-              jsx('button', {
-                type: 'button',
-                onClick: () => setShowNew(v => !v),
-                className: showNew ? 't3l-btn-soft' : 't3l-btn-primary !py-1 !px-2.5 !text-[11.5px]',
-                children: showNew ? t('panel.hideNew') : `+ ${t('panel.new')}`,
-              }),
-              jsx('button', {
-                type: 'button',
-                onClick: () => {
-                  storeActions.setMenuOpen(false)
-                  host.navigate('/t3agents')
-                },
-                title: t('brand.consoleTitle'),
-                className: 't3l-icon-btn',
-                children: jsx(Codicon, { name: 'layout-sidebar-left' }),
-              }),
-            ],
-          }),
+          jsx(T3AgentsIcon, { size: 16, className: 't3l-icon-themed' }),
+          jsx('span', { className: 'text-[13px] font-semibold', style: { color: 'var(--ui-text-primary)' }, children: t('brand.name') }),
           showOnboarding
-            ? jsx('div', {
-                className: 'p-3 shrink-0',
-                style: { borderBottom: '1px solid var(--ui-stroke-secondary)' },
-                children: jsx(EnvironmentSetupCard, { compact: true, stateInfo: snap.stateInfo, t }),
+            ? jsx('span', {
+                className: 'text-[10.5px] px-1.5 py-0.5 rounded',
+                style: {
+                  color: 'var(--ui-status-warning, #e6b450)',
+                  background: 'color-mix(in srgb, var(--ui-status-warning, #e6b450) 12%, transparent)',
+                },
+                children: t('panel.badge_needs_setup'),
               })
             : null,
-          showNew
-            ? jsx('div', {
-                className: 't3l-scroll p-3 shrink-0 max-h-[52dvh] overflow-y-auto',
-                style: { borderBottom: '1px solid var(--ui-stroke-secondary)' },
-                children: jsx(LaunchForm, {
-                  compact: true,
-                  defaultWorkspace: cwd || snap.stateInfo?.defaultWorkspace || '',
-                  hermesSessionId,
-                  sessionIds,
-                  onCancel: () => setShowNew(false),
-                  onLaunched: res => {
-                    setShowNew(false)
-                    if (res?.threadId) storeActions.openDrawer(res.threadId)
-                  },
-                }),
-              })
-            : null,
-          jsxs('div', {
-            className: 'px-3 py-2 flex items-center gap-1 shrink-0 flex-wrap',
-            style: { borderBottom: '1px solid var(--ui-stroke-secondary)' },
-            children: [
-              jsx('button', { type: 'button', onClick: () => setTab('current'), className: 't3l-tab', 'data-active': String(tab === 'current'), children: t('panel.tab_current_n', counts.current) }),
-              jsx('button', { type: 'button', onClick: () => setTab('project'), className: 't3l-tab', 'data-active': String(tab === 'project'), children: t('panel.tab_project_n', counts.project) }),
-              jsx('button', { type: 'button', onClick: () => setTab('all'), className: 't3l-tab', 'data-active': String(tab === 'all'), children: t('panel.tab_all_n', counts.all) }),
-              jsx('button', { type: 'button', onClick: () => setTab('expired'), className: 't3l-tab', 'data-active': String(tab === 'expired'), children: t('panel.tab_expired_n', counts.expired) }),
-              jsx('div', { className: 'flex-1' }),
-              tab === 'expired' && expiredThreads.length > 0
-                ? jsx('button', {
-                    type: 'button',
-                    onClick: cleanup,
-                    disabled: cleaning,
-                    className: 't3l-btn-soft',
-                    children: cleaning ? t('panel.cleaning') : t('panel.cleanup'),
-                  })
-                : null,
-            ],
+          jsx('div', { className: 'flex-1' }),
+          jsx('button', {
+            type: 'button',
+            onClick: () => setShowNew(v => !v),
+            className: showNew ? 't3l-btn-soft' : 't3l-btn-primary !py-1 !px-2.5 !text-[11.5px]',
+            children: showNew ? t('panel.hideNew') : `+ ${t('panel.new')}`,
           }),
-          jsx('div', {
-            className: 't3l-scroll flex-1 min-h-0 overflow-y-auto p-2 flex flex-col gap-1',
-            children: currentList.length === 0
-              ? jsx('div', {
-                  className: 'py-6 px-4 text-center text-[12px]',
-                  style: { color: 'var(--ui-text-tertiary)' },
-                  children: tab === 'current' ? t('panel.empty_session') : t('panel.empty_other'),
-                })
-              : currentList.map(item => {
-                  const alias = displayAlias(item)
-                  return jsxs('div', {
-                    className: 't3l-row',
-                    children: [
-                      jsx(AgentAvatar, { provider: item, status: item.status, waitingForInput: item.waitingForInput, t }),
-                      jsxs('div', {
-                        className: 'flex-1 min-w-0 flex flex-col gap-0.5',
-                        children: [
-                          jsxs('div', {
-                            className: 'flex items-center gap-1.5 min-w-0',
-                            children: [
-                              jsx('span', { className: 't3l-alias-badge', title: `@t3:${alias}`, children: `@t3:${shorten(alias, 14)}` }),
-                              jsx('span', { className: 'text-[12.5px] font-medium truncate', style: { color: 'var(--ui-text-primary)' }, children: item.title || item.threadId }),
-                            ],
-                          }),
-                          jsx('div', {
-                            className: 'text-[11px] truncate',
-                            style: { color: 'var(--ui-text-quaternary)' },
-                            children: [shortModel(item.model), item.projectName || '', timeAgo(item.updatedAt || item.lastActiveAt, CTX?.i18n?.locale || 'en')].filter(Boolean).join(' · '),
-                          }),
-                        ],
-                      }),
-                      jsxs('div', {
-                        className: 't3l-row-actions',
-                        children: [
-                          jsx('button', {
-                            type: 'button',
-                            onClick: () => storeActions.mentionThread(item),
-                            className: 't3l-btn-accent t3l-row-action',
-                            title: t('panel.mention_title', alias),
-                            children: t('panel.mention'),
-                          }),
-                          jsx('button', {
-                            type: 'button',
-                            onClick: () => archiveThread(item.threadId),
-                            disabled: Boolean(archivingId),
-                            className: 't3l-btn-soft t3l-row-action',
-                            title: t('panel.archive_title'),
-                            children: archivingId === item.threadId ? t('panel.archiving') : t('panel.archive'),
-                          }),
-                          jsx('button', {
-                            type: 'button',
-                            onClick: () => storeActions.openDrawer(item.threadId),
-                            className: 't3l-btn-soft t3l-row-action',
-                            title: t('panel.view_title'),
-                            children: t('panel.view'),
-                          }),
-                        ],
-                      }),
-                    ],
-                  }, item.threadId)
-                }),
+          jsx('button', {
+            type: 'button',
+            onClick: () => {
+              storeActions.closeComposerMenu()
+              host.navigate('/t3agents')
+            },
+            title: t('brand.consoleTitle'),
+            className: 't3l-icon-btn',
+            children: jsx(Codicon, { name: 'layout-sidebar-left' }),
           }),
         ],
+      }),
+      showOnboarding
+        ? jsx('div', {
+            className: 'p-3 shrink-0',
+            style: { borderBottom: '1px solid var(--ui-stroke-secondary)' },
+            children: jsx(EnvironmentSetupCard, { compact: true, stateInfo: snap.stateInfo, t }),
+          })
+        : null,
+      showNew
+        ? jsx('div', {
+            className: 't3l-scroll p-3 shrink-0 max-h-[52dvh] overflow-y-auto',
+            style: { borderBottom: '1px solid var(--ui-stroke-secondary)' },
+            children: jsx(LaunchForm, {
+              compact: true,
+              defaultWorkspace: cwd || snap.stateInfo?.defaultWorkspace || '',
+              hermesSessionId,
+              sessionIds,
+              onCancel: () => setShowNew(false),
+              onLaunched: res => {
+                setShowNew(false)
+                if (res?.threadId) storeActions.openDrawer(res.threadId)
+              },
+            }),
+          })
+        : null,
+      jsxs('div', {
+        className: 'px-3 py-2 flex items-center gap-1 shrink-0 flex-wrap',
+        style: { borderBottom: '1px solid var(--ui-stroke-secondary)' },
+        children: [
+          jsx('button', { type: 'button', onClick: () => setTab('current'), className: 't3l-tab', 'data-active': String(tab === 'current'), children: t('panel.tab_current_n', counts.current) }),
+          jsx('button', { type: 'button', onClick: () => setTab('project'), className: 't3l-tab', 'data-active': String(tab === 'project'), children: t('panel.tab_project_n', counts.project) }),
+          jsx('button', { type: 'button', onClick: () => setTab('agent'), className: 't3l-tab', 'data-active': String(tab === 'agent'), children: t('panel.tab_agent_n', counts.agent) }),
+        ],
+      }),
+      jsx('div', {
+        className: 't3l-scroll flex-1 min-h-0 overflow-y-auto p-2 flex flex-col gap-1',
+        children: currentList.length === 0
+          ? jsx('div', {
+              className: 'py-6 px-4 text-center text-[12px]',
+              style: { color: 'var(--ui-text-tertiary)' },
+              children: tab === 'current' ? t('panel.empty_session') : tab === 'project' ? t('panel.empty_project') : t('panel.empty_agent'),
+            })
+          : (() => {
+              const renderRow = item => {
+                const alias = displayAlias(item)
+                return jsxs('div', {
+                  className: 't3l-row',
+                  children: [
+                    jsx(AgentAvatar, { provider: item, status: item.status, waitingForInput: item.waitingForInput, t }),
+                    jsxs('div', {
+                      className: 'flex-1 min-w-0 flex flex-col gap-0.5',
+                      children: [
+                        jsxs('div', {
+                          className: 'flex items-center gap-1.5 min-w-0',
+                          children: [
+                            jsx('span', { className: 't3l-alias-badge', title: `@t3:${alias}`, children: `@t3:${shorten(alias, 14)}` }),
+                            jsx('span', { className: 'text-[12.5px] font-medium truncate', style: { color: 'var(--ui-text-primary)' }, children: item.title || item.threadId }),
+                          ],
+                        }),
+                        jsx('div', {
+                          className: 'text-[11px] truncate',
+                          style: { color: 'var(--ui-text-quaternary)' },
+                          children: [shortModel(item.model), item.hermesProjectName || item.sessionGroupLabel || '', timeAgo(item.updatedAt || item.lastActiveAt, activeLocale || CTX?.i18n?.locale || 'en')].filter(Boolean).join(' · '),
+                        }),
+                      ],
+                    }),
+                    jsxs('div', {
+                      className: 't3l-row-actions',
+                      children: [
+                        jsx('button', {
+                          type: 'button',
+                          onClick: () => storeActions.mentionThread(item),
+                          className: 't3l-btn-accent t3l-row-action',
+                          title: t('panel.mention_title', alias),
+                          children: t('panel.mention'),
+                        }),
+                        jsx('button', {
+                          type: 'button',
+                          onClick: () => archiveThread(item.threadId),
+                          disabled: Boolean(archivingId),
+                          className: 't3l-btn-soft t3l-row-action',
+                          title: t('panel.archive_title'),
+                          children: archivingId === item.threadId ? t('panel.archiving') : t('panel.archive'),
+                        }),
+                        jsx('button', {
+                          type: 'button',
+                          onClick: () => storeActions.openDrawer(item.threadId),
+                          className: 't3l-btn-soft t3l-row-action',
+                          title: t('panel.view_title'),
+                          children: t('panel.view'),
+                        }),
+                      ],
+                    }),
+                  ],
+                }, item.threadId)
+              }
+              if (tab === 'current') return currentList.map(renderRow)
+              if (tab === 'project') {
+                const sessions = projectTree.flatMap(ag => ag.projects.flatMap(pr => pr.sessions))
+                return sessions.map(sess => {
+                  const sessCollapsed = Boolean(collapsed[sess.key])
+                  return jsxs('div', {
+                    className: 'flex flex-col gap-0.5 mb-1.5',
+                    children: [
+                      jsxs('button', {
+                        type: 'button',
+                        onClick: () => toggleCollapse(sess.key),
+                        'aria-expanded': String(!sessCollapsed),
+                        className: 't3l-switcher-group-label',
+                        children: [
+                          jsxs('span', {
+                            className: 'inline-flex items-center gap-1.5 min-w-0 truncate',
+                            children: [
+                              jsx(Codicon, { name: sessCollapsed ? 'chevron-right' : 'chevron-down', className: 'text-[10.5px] shrink-0 opacity-70' }),
+                              jsx(Codicon, { name: sess.unbound ? 'circle-outline' : 'comment-discussion', className: 'text-[11px] shrink-0 opacity-80' }),
+                              jsx('span', { className: 'truncate', children: sess.label }),
+                            ],
+                          }),
+                          jsx('span', { className: 'shrink-0', children: String(sess.items.length) }),
+                        ],
+                      }),
+                      ...(sessCollapsed ? [] : sess.items.map(renderRow)),
+                    ],
+                  }, sess.key)
+                })
+              }
+              // tab === 'agent': Level 2 (Project path, optional) -> Level 3 (Session)
+              const projects = agentTree.flatMap(ag => ag.projects)
+              return projects.map(pr => {
+                const projCollapsed = pr.hasProject && Boolean(collapsed[pr.key])
+                return jsxs('div', {
+                  className: 'flex flex-col gap-0.5 mb-2',
+                  children: [
+                    pr.hasProject
+                      ? jsxs('button', {
+                          type: 'button',
+                          onClick: () => toggleCollapse(pr.key),
+                          'aria-expanded': String(!projCollapsed),
+                          className: 't3l-switcher-group-label',
+                          title: pr.path || pr.label,
+                          children: [
+                            jsxs('span', {
+                              className: 'inline-flex items-center gap-1.5 min-w-0 truncate',
+                              children: [
+                                jsx(Codicon, { name: projCollapsed ? 'chevron-right' : 'chevron-down', className: 'text-[10.5px] shrink-0 opacity-70' }),
+                                jsx(Codicon, { name: 'folder', className: 'text-[11px] shrink-0 opacity-80' }),
+                                jsx('span', { className: 'truncate', children: pr.label }),
+                                pr.path ? jsx('span', { className: 't3l-hier-project-path', children: pr.path }) : null,
+                              ],
+                            }),
+                            jsx('span', { className: 'shrink-0', children: String(pr.total) }),
+                          ],
+                        })
+                      : null,
+                    ...(projCollapsed
+                      ? []
+                      : pr.sessions.map(sess => {
+                          const sessCollapsed = Boolean(collapsed[sess.key])
+                          return jsxs('div', {
+                            className: 'flex flex-col gap-0.5 mb-1',
+                            children: [
+                              jsxs('button', {
+                                type: 'button',
+                                onClick: () => toggleCollapse(sess.key),
+                                'aria-expanded': String(!sessCollapsed),
+                                className: 't3l-hier-session',
+                                'data-flat': String(!pr.hasProject),
+                                children: [
+                                  jsxs('span', {
+                                    className: 'inline-flex items-center gap-1.5 min-w-0 truncate',
+                                    children: [
+                                      jsx(Codicon, { name: sessCollapsed ? 'chevron-right' : 'chevron-down', className: 'text-[10px] shrink-0 opacity-70' }),
+                                      jsx(Codicon, { name: sess.unbound ? 'circle-outline' : 'comment-discussion', className: 'text-[10.5px] shrink-0 opacity-80' }),
+                                      jsx('span', { className: 'truncate', children: sess.label }),
+                                    ],
+                                  }),
+                                  jsx('span', { className: 'shrink-0', children: String(sess.items.length) }),
+                                ],
+                              }),
+                              ...(sessCollapsed ? [] : sess.items.map(renderRow)),
+                            ],
+                          }, sess.key)
+                        })),
+                  ],
+                }, pr.key)
+              })
+            })(),
       }),
     ],
   })
@@ -3620,100 +4206,120 @@ function ChatDrawerOverlay() {
   const snap = useStore()
   const stack = snap.drawerStack || []
   const currentId = stack.length > 0 ? stack[stack.length - 1] : null
+  const menuOpen = Boolean(snap.composerMenuOpen) && !currentId && !isProfileBlocked()
+  const overlayRef = useRef(null)
+  const [menuLayout, setMenuLayout] = useState({ visible: true, right: 16, bottom: 72 })
 
   useEffect(() => {
-    if (!currentId) return
+    if (!currentId && !menuOpen) return
     const onKey = e => {
-      if (e.key === 'Escape') storeActions.closeDrawer()
+      if (e.key !== 'Escape') return
+      if (currentId) storeActions.closeDrawer()
+      else if (menuOpen) storeActions.closeComposerMenu()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [currentId])
+  }, [currentId, menuOpen])
 
-  if (!currentId) return null
-  return jsxs('div', {
-    className: 't3l-overlay-root',
-    style: { position: 'absolute', inset: 0, zIndex: 60, pointerEvents: 'auto' },
-    children: [
-      jsx('div', { className: 't3l-backdrop', style: { pointerEvents: 'auto' }, onClick: () => storeActions.closeDrawer() }),
-      jsx('div', {
-        className: 't3l-drawer',
-        style: { pointerEvents: 'auto' },
-        onClick: e => e.stopPropagation(),
-        onMouseDown: e => e.stopPropagation(),
-        children: jsx(ThreadDetail, {
-          threadId: currentId,
-          canGoBack: stack.length > 1,
-          onBack: () => storeActions.popDrawer(),
-          onOpenThread: id => storeActions.pushDrawer(id),
-          onSwitchThread: id => storeActions.replaceDrawer(id),
-          onClose: () => storeActions.closeDrawer(),
+  useLayoutEffect(() => {
+    if (!menuOpen) return
+    const recompute = () => {
+      const el = overlayRef.current
+      if (!el || typeof el.getBoundingClientRect !== 'function') return
+      const box = el.getBoundingClientRect()
+      if (!box || box.width <= 0 || box.height <= 0) {
+        setMenuLayout({ visible: false, right: 16, bottom: 72 })
+        return
+      }
+      const anchor = snap.composerMenuAnchor
+      if (anchor && typeof anchor.right === 'number' && typeof anchor.left === 'number') {
+        if (anchor.right < box.left - 60 || anchor.left > box.right + 60) {
+          setMenuLayout({ visible: false, right: 16, bottom: 72 })
+          return
+        }
+        const right = Math.max(12, Math.min(Math.max(12, Math.round(box.width - 320)), Math.round(box.right - anchor.right)))
+        const bottom = Math.max(12, Math.min(Math.max(12, Math.round(box.height - 200)), Math.round(box.bottom - anchor.top + 8)))
+        setMenuLayout({ visible: true, right, bottom })
+        return
+      }
+      setMenuLayout({ visible: true, right: 16, bottom: 72 })
+    }
+    recompute()
+    window.addEventListener('resize', recompute)
+    return () => window.removeEventListener('resize', recompute)
+  }, [menuOpen, snap.composerMenuAnchor])
+
+  if (currentId) {
+    return jsxs('div', {
+      className: 't3l-overlay-root',
+      style: { position: 'absolute', inset: 0, zIndex: 60, pointerEvents: 'auto' },
+      children: [
+        jsx('div', { className: 't3l-backdrop', style: { pointerEvents: 'auto' }, onClick: () => storeActions.closeDrawer() }),
+        jsx('div', {
+          className: 't3l-drawer',
+          style: { pointerEvents: 'auto' },
+          onClick: e => e.stopPropagation(),
+          onMouseDown: e => e.stopPropagation(),
+          children: jsx(ThreadDetail, {
+            threadId: currentId,
+            canGoBack: stack.length > 1,
+            onBack: () => storeActions.popDrawer(),
+            onOpenThread: id => storeActions.pushDrawer(id),
+            onSwitchThread: id => storeActions.replaceDrawer(id),
+            onClose: () => storeActions.closeDrawer(),
+          }),
         }),
-      }),
-    ],
+      ],
+    })
+  }
+
+  if (!menuOpen) return null
+
+  return jsxs('div', {
+    ref: overlayRef,
+    className: 't3l-menu-overlay-root',
+    style: {
+      position: 'absolute',
+      inset: 0,
+      zIndex: 70,
+      pointerEvents: menuLayout.visible ? 'auto' : 'none',
+    },
+    children: menuLayout.visible
+      ? [
+          jsx('div', {
+            className: 't3l-menu-backdrop',
+            style: { position: 'absolute', inset: 0, background: 'transparent', pointerEvents: 'auto' },
+            onMouseDown: e => {
+              e.stopPropagation()
+              storeActions.closeComposerMenu()
+            },
+          }),
+          jsx('div', {
+            role: 'dialog',
+            'aria-label': 'T3Agents',
+            className: 't3l-popover-panel p-0',
+            style: {
+              position: 'absolute',
+              right: `${menuLayout.right}px`,
+              bottom: `${menuLayout.bottom}px`,
+              width: 'min(450px, calc(100% - 24px))',
+              maxHeight: 'min(72dvh, calc(100% - 88px), 660px)',
+              padding: 0,
+              zIndex: 1,
+              pointerEvents: 'auto',
+            },
+            onMouseDown: e => e.stopPropagation(),
+            onClick: e => e.stopPropagation(),
+            children: jsx(ComposerMenuPanel, {}),
+          }),
+        ]
+      : null,
   })
 }
 
 // ---------------------------------------------------------------------------
 // Console page (/t3agents)
 // ---------------------------------------------------------------------------
-
-function ProfileControls({ t }) {
-  const snap = useStore()
-  const [busy, setBusy] = useState(false)
-  const toggleEnabled = async () => {
-    if (busy) return
-    if (snap.profileEnabled) {
-      if (typeof window !== 'undefined' && !window.confirm(t('console.confirm_disable'))) return
-    }
-    setBusy(true)
-    try {
-      await storeActions.updateProfile({ enabled: !snap.profileEnabled })
-      notify('success', t(snap.profileEnabled ? 'console.profile_disabled_ok' : 'console.profile_enabled_ok'))
-      refreshMeta()
-    } catch (e) {
-      notify('error', `${t('console.profile_update_failed')}: ${localizedError(e, t)}`)
-    } finally {
-      setBusy(false)
-    }
-  }
-  const toggleFullAccess = async () => {
-    if (busy) return
-    if (!snap.allowFullAccess) {
-      if (typeof window !== 'undefined' && !window.confirm(t('console.confirm_enable_full'))) return
-    }
-    setBusy(true)
-    try {
-      await storeActions.updateProfile({ allowFullAccess: !snap.allowFullAccess })
-      notify('success', t('console.full_access_updated'))
-    } catch (e) {
-      notify('error', localizedError(e, t))
-    } finally {
-      setBusy(false)
-    }
-  }
-  return jsxs('div', {
-    className: 'px-3.5 pb-2.5 flex items-center gap-1.5 flex-wrap shrink-0 text-[10.5px]',
-    style: { color: 'var(--ui-text-tertiary)' },
-    children: [
-      jsx('span', { className: 'min-w-0 truncate', children: t('console.profile_label', snap.profileLabel || snap.profile || 'default') }),
-      jsx('button', {
-        type: 'button',
-        onClick: toggleEnabled,
-        disabled: busy,
-        className: 't3l-btn-soft',
-        children: snap.profileEnabled === false ? t('console.enable_profile') : t('console.disable_profile'),
-      }),
-      jsx('button', {
-        type: 'button',
-        onClick: toggleFullAccess,
-        disabled: busy,
-        className: snap.allowFullAccess ? 't3l-btn-accent' : 't3l-btn-soft',
-        children: snap.allowFullAccess ? t('console.allow_full_access_on') : t('console.allow_full_access_off'),
-      }),
-    ],
-  })
-}
 
 function ConsoleDisabledNotice({ t }) {
   const snap = useStore()
@@ -3736,7 +4342,7 @@ function ConsoleDisabledNotice({ t }) {
   return jsxs('div', {
     className: 'flex-1 flex flex-col items-center justify-center gap-3 px-6 text-center',
     children: [
-      jsx(T3AgentsIcon, { size: 32 }),
+      jsx(T3AgentsIcon, { size: 32, className: 't3l-icon-themed' }),
       jsx('div', { className: 'text-[15px] font-semibold', style: { color: 'var(--ui-text-primary)' }, children: unavailable ? t('not_enabled.title') : t('disabled.title') }),
       jsx('div', {
         className: 'text-[12.5px] max-w-md break-words',
@@ -3765,6 +4371,8 @@ function T3LocalPage() {
   const [filterMode, setFilterMode] = useState('active')
   const [creating, setCreating] = useState(false)
   const [cleaning, setCleaning] = useState(false)
+  const [collapsed, setCollapsed] = useState({})
+  const toggleCollapse = key => setCollapsed(prev => ({ ...prev, [key]: !prev[key] }))
 
   const selected = history.length > 0 ? history[history.length - 1] : null
   const blocked = isProfileBlocked()
@@ -3791,30 +4399,29 @@ function T3LocalPage() {
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase()
     return (snap.threads || [])
-      .filter(x => x && !isSubagentChildThread(x))
+      .filter(x => x && !isSubagentChildThread(x) && !x.archived)
       .filter(x => {
-        const cat = classifyThreadView(x, { sessionIds, cwd, ttlDays: snap.ttlDays })
-        if (filterMode === 'active') return cat !== 'expired' && cat !== 'archived'
-        if (filterMode === 'expired') return cat === 'expired'
-        if (filterMode === 'archived') return cat === 'archived' || Boolean(x.archived)
+        const cat = classifyThreadView(x, { sessionIds, cwd, ttlDays: 14 })
+        if (cat === 'archived') return false
+        if (filterMode === 'active') return cat !== 'expired' && !x.expired
+        if (filterMode === 'expired') return cat === 'expired' || Boolean(x.expired)
         return true
       })
       .filter(x => {
         if (!q) return true
-        return `${x.alias || ''} ${x.title || ''} ${x.projectName || ''} ${x.threadId || ''}`.toLowerCase().includes(q)
+        return `${x.alias || ''} ${x.title || ''} ${x.projectName || ''} ${x.agentGroupLabel || ''} ${x.projectGroupLabel || ''} ${x.hermesProjectPath || ''} ${x.sessionGroupLabel || ''} ${x.groupLabel || ''} ${x.hermesSessionTitle || ''} ${x.threadId || ''}`.toLowerCase().includes(q)
       })
       .sort((a, b) => new Date(b.updatedAt || b.lastActiveAt || 0) - new Date(a.updatedAt || a.lastActiveAt || 0))
-  }, [snap.threads, search, filterMode, sessionIds, cwd, snap.ttlDays])
+  }, [snap.threads, search, filterMode, sessionIds, cwd])
 
-  const groupedByProject = useMemo(() => {
-    const map = new Map()
-    for (const x of filtered) {
-      const key = displayProjectName(x.projectName || x.workspaceRoot, t('detail.project_fallback'))
-      if (!map.has(key)) map.set(key, [])
-      map.get(key).push(x)
-    }
-    return Array.from(map.entries())
-  }, [filtered, t])
+  const groupedTree = useMemo(
+    () => buildThreeLevelGroups(filtered, {
+      agentFallback: t('group.agent_fallback'),
+      unnamedSession: t('group.unnamed_session'),
+      unassignedSession: t('group.unassigned_session'),
+    }),
+    [filtered, t]
+  )
 
   const runningCount = useMemo(
     () => (snap.threads || []).filter(x => x && !x.archived && !isSubagentChildThread(x) && ACTIVE_STATUSES.has(x.status)).length,
@@ -3825,7 +4432,7 @@ function T3LocalPage() {
     if (cleaning) return
     setCleaning(true)
     try {
-      await storeActions.archiveExpired(snap.ttlDays === 30 ? 30 : 7)
+      await storeActions.archiveExpired(14)
     } catch (e) {
       notify('error', localizedError(e, t))
     } finally {
@@ -3845,7 +4452,7 @@ function T3LocalPage() {
             className: 'px-3 pt-3 pb-2.5 flex items-center gap-1.5 shrink-0 min-w-0',
             children: [
               jsx('button', { type: 'button', onClick: exitConsole, title: `${t('common.back')} (Esc)`, className: 't3l-icon-btn shrink-0', children: jsx(Codicon, { name: 'arrow-left' }) }),
-              jsx(T3AgentsIcon, { size: 16 }),
+              jsx(T3AgentsIcon, { size: 16, className: 't3l-icon-themed' }),
               jsx('div', { className: 'font-semibold text-[14px] truncate', style: { color: 'var(--ui-text-primary)' }, children: t('console.title') }),
               runningCount > 0
                 ? jsx('span', { className: 't3l-count-pill shrink-0', 'data-running': 'true', children: String(runningCount) })
@@ -3859,19 +4466,7 @@ function T3LocalPage() {
                 style: { padding: '4px 10px', fontSize: '11.5px' },
                 children: `+ ${t('panel.new')}`,
               }),
-              jsx('button', {
-                type: 'button',
-                onClick: () => { refreshThreads({ force: true }); refreshMeta() },
-                title: t('common.refresh'),
-                className: 't3l-icon-btn shrink-0',
-                children: jsx(Codicon, { name: snap.loading ? 'loading' : 'refresh', className: snap.loading ? 't3l-spin' : undefined }),
-              }),
             ],
-          }),
-          jsx(ProfileControls, { t }),
-          jsx('div', {
-            className: 'px-3.5 pb-2 shrink-0',
-            children: jsx(ProviderTools, { compact: true, t }),
           }),
           jsx('div', {
             className: 'px-3.5 pb-2.5 shrink-0',
@@ -3888,7 +4483,6 @@ function T3LocalPage() {
               [
                 { id: 'active', label: t('console.filter_active') },
                 { id: 'expired', label: `${t('console.filter_expired')} (${snap.counts?.expired ?? snap.expiredCount ?? 0})` },
-                { id: 'archived', label: `${t('console.filter_archived')} (${snap.counts?.archived ?? 0})` },
                 { id: 'all', label: t('console.filter_all') },
               ].map(f => jsx('button', {
                 type: 'button',
@@ -3916,55 +4510,135 @@ function T3LocalPage() {
                 ? jsx('div', { className: 'px-2 py-3 text-[12px] break-words', style: { color: 'var(--ui-red, #e06c75)' }, children: snap.error })
                 : !snap.loadedOnce
                   ? jsx('div', { className: 'px-2 py-3 text-[12px]', style: { color: 'var(--ui-text-tertiary)' }, children: t('console.loading') })
-                  : groupedByProject.length === 0
+                  : filtered.length === 0
                     ? jsx('div', { className: 'px-2 py-6 text-center text-[12px]', style: { color: 'var(--ui-text-tertiary)' }, children: t('console.empty') })
-                    : groupedByProject.map(([projName, items]) => jsxs('div', {
-                        className: 't3l-page-group',
-                        children: [
-                          jsxs('div', {
-                            className: 't3l-page-group-label',
+                    : (() => {
+                        const renderConsoleRow = item => {
+                          const active = !creating && selected === item.threadId
+                          const bound = isThreadBound(item, sessionIds)
+                          const alias = displayAlias(item)
+                          const subCount = item.childCount || 0
+                          return jsxs('button', {
+                            type: 'button',
+                            onClick: () => {
+                              setCreating(false)
+                              setHistory([item.threadId])
+                            },
+                            className: 't3l-page-row',
+                            'data-active': String(active),
+                            title: item.title || item.threadId,
                             children: [
-                              jsx('span', { className: 'truncate min-w-0', children: projName }),
-                              jsx('span', { className: 'shrink-0', children: String(items.length) }),
+                              jsxs('div', {
+                                className: 't3l-page-row-head',
+                                children: [
+                                  jsx(AgentAvatar, { provider: item, status: item.status, waitingForInput: item.waitingForInput, t }),
+                                  jsx('span', { className: 't3l-alias-badge', children: `@t3:${shorten(alias, 14)}` }),
+                                  jsx('span', { className: 't3l-page-row-title', children: item.title || item.threadId }),
+                                ],
+                              }),
+                              jsxs('div', {
+                                className: 't3l-page-row-meta',
+                                children: [
+                                  jsx('span', { className: 't3l-page-row-model', children: shortModel(item.model) }),
+                                  jsx('span', { className: 'shrink-0', children: timeAgo(item.updatedAt || item.lastActiveAt, activeLocale || CTX?.i18n?.locale || 'en') }),
+                                  subCount > 0 ? jsx('span', { className: 'shrink-0', children: `· ${t('console.children_n', subCount)}` }) : null,
+                                  bound ? jsx('span', { className: 'shrink-0 font-medium', style: { color: 'var(--ui-accent)' }, children: t('console.bound') }) : null,
+                                ],
+                              }),
                             ],
-                          }),
-                          ...items.map(item => {
-                            const active = !creating && selected === item.threadId
-                            const bound = isThreadBound(item, sessionIds)
-                            const alias = displayAlias(item)
-                            const subCount = item.childCount || 0
-                            return jsxs('button', {
-                              type: 'button',
-                              onClick: () => {
-                                setCreating(false)
-                                setHistory([item.threadId])
-                              },
-                              className: 't3l-page-row',
-                              'data-active': String(active),
-                              title: item.title || item.threadId,
-                              children: [
-                                jsxs('div', {
-                                  className: 't3l-page-row-head',
-                                  children: [
-                                    jsx(AgentAvatar, { provider: item, status: item.status, waitingForInput: item.waitingForInput, t }),
-                                    jsx('span', { className: 't3l-alias-badge', children: `@t3:${shorten(alias, 14)}` }),
-                                    jsx('span', { className: 't3l-page-row-title', children: item.title || item.threadId }),
-                                  ],
-                                }),
-                                jsxs('div', {
-                                  className: 't3l-page-row-meta',
-                                  children: [
-                                    jsx('span', { className: 't3l-page-row-model', children: shortModel(item.model) }),
-                                    jsx('span', { className: 'shrink-0', children: timeAgo(item.updatedAt || item.lastActiveAt, CTX?.i18n?.locale || 'en') }),
-                                    subCount > 0 ? jsx('span', { className: 'shrink-0', children: `· ${t('console.children_n', subCount)}` }) : null,
-                                    bound ? jsx('span', { className: 'shrink-0 font-medium', style: { color: 'var(--ui-accent)' }, children: t('console.bound') }) : null,
-                                  ],
-                                }),
-                              ],
-                            }, item.threadId)
-                          }),
-                        ],
-                      }, projName)),
+                          }, item.threadId)
+                        }
+                        return groupedTree.map(ag => {
+                          const agCollapsed = Boolean(collapsed[ag.key])
+                          return jsxs('div', {
+                            className: 't3l-page-group',
+                            children: [
+                              jsxs('button', {
+                                type: 'button',
+                                onClick: () => toggleCollapse(ag.key),
+                                'aria-expanded': String(!agCollapsed),
+                                className: 't3l-hier-agent',
+                                children: [
+                                  jsxs('span', {
+                                    className: 'inline-flex items-center gap-1.5 truncate min-w-0',
+                                    children: [
+                                      jsx(Codicon, { name: agCollapsed ? 'chevron-right' : 'chevron-down', className: 'text-[11px] shrink-0 opacity-70' }),
+                                      jsx(Codicon, { name: 'hubot', className: 'text-[12px] shrink-0 opacity-85' }),
+                                      jsx('span', { className: 'truncate', children: ag.label }),
+                                    ],
+                                  }),
+                                  jsx('span', { className: 'shrink-0', children: String(ag.total) }),
+                                ],
+                              }),
+                              ...(agCollapsed
+                                ? []
+                                : ag.projects.map(pr => {
+                                    const projCollapsed = pr.hasProject && Boolean(collapsed[pr.key])
+                                    return jsxs('div', {
+                                      className: 'flex flex-col gap-0.5',
+                                      children: [
+                                        pr.hasProject
+                                          ? jsxs('button', {
+                                              type: 'button',
+                                              onClick: () => toggleCollapse(pr.key),
+                                              'aria-expanded': String(!projCollapsed),
+                                              className: 't3l-hier-project',
+                                              title: pr.path || pr.label,
+                                              children: [
+                                                jsxs('span', {
+                                                  className: 'inline-flex items-center gap-1.5 truncate min-w-0',
+                                                  children: [
+                                                    jsx(Codicon, { name: projCollapsed ? 'chevron-right' : 'chevron-down', className: 'text-[10.5px] shrink-0 opacity-70' }),
+                                                    jsx(Codicon, { name: 'folder', className: 'text-[11px] shrink-0 opacity-80' }),
+                                                    jsx('span', { className: 'truncate', children: pr.label }),
+                                                    pr.path ? jsx('span', { className: 't3l-hier-project-path', children: pr.path }) : null,
+                                                  ],
+                                                }),
+                                                jsx('span', { className: 'shrink-0', children: String(pr.total) }),
+                                              ],
+                                            })
+                                          : null,
+                                        ...(projCollapsed
+                                          ? []
+                                          : pr.sessions.map(sess => {
+                                              const sessCollapsed = Boolean(collapsed[sess.key])
+                                              return jsxs('div', {
+                                                className: 'flex flex-col gap-0.5',
+                                                children: [
+                                                  jsxs('button', {
+                                                    type: 'button',
+                                                    onClick: () => toggleCollapse(sess.key),
+                                                    'aria-expanded': String(!sessCollapsed),
+                                                    className: 't3l-hier-session',
+                                                    'data-flat': String(!pr.hasProject),
+                                                    children: [
+                                                      jsxs('span', {
+                                                        className: 'inline-flex items-center gap-1.5 truncate min-w-0',
+                                                        children: [
+                                                          jsx(Codicon, { name: sessCollapsed ? 'chevron-right' : 'chevron-down', className: 'text-[10px] shrink-0 opacity-70' }),
+                                                          jsx(Codicon, { name: sess.unbound ? 'circle-outline' : 'comment-discussion', className: 'text-[10.5px] shrink-0 opacity-80' }),
+                                                          jsx('span', { className: 'truncate', children: sess.label }),
+                                                        ],
+                                                      }),
+                                                      jsx('span', { className: 'shrink-0', children: String(sess.items.length) }),
+                                                    ],
+                                                  }),
+                                                  ...(sessCollapsed ? [] : sess.items.map(renderConsoleRow)),
+                                                ],
+                                              }, sess.key)
+                                            })),
+                                      ],
+                                    }, pr.key)
+                                  })),
+                            ],
+                          }, ag.key)
+                        })
+                      })(),
+          }),
+          jsx('div', {
+            className: 'px-3 py-2 shrink-0',
+            style: { borderTop: '1px solid var(--ui-stroke-secondary)' },
+            children: jsx(ProviderTools, { compact: true, includeThreads: true, t }),
           }),
         ],
       }),
@@ -3999,7 +4673,7 @@ function T3LocalPage() {
                   style: { color: 'var(--ui-text-tertiary)' },
                   children: [
                     showOnboarding ? jsx('div', { className: 'max-w-md w-full text-left', children: jsx(EnvironmentSetupCard, { stateInfo: snap.stateInfo, t }) }) : null,
-                    jsx('div', { className: 't3l-empty-mark', children: jsx(T3AgentsIcon, { size: 28, className: 'opacity-85' }) }),
+                    jsx('div', { className: 't3l-empty-mark', children: jsx(T3AgentsIcon, { size: 28, className: 't3l-icon-themed opacity-85' }) }),
                     jsx('div', { className: 'text-[15px] font-semibold', style: { color: 'var(--ui-text-primary)' }, children: t('console.title') }),
                     jsx('div', { className: 'text-[12.5px] max-w-md', children: t('console.description') }),
                     jsxs('div', {
@@ -4101,12 +4775,25 @@ export default {
   description: 'Local T3 Code sub-agents for Hermes: dispatch, configure, read, and reuse local coding-agent threads with per-task model/thinking control, profile-isolated state, and loopback-only networking.',
   register(ctx) {
     CTX = ctx
+    activeLocale = resolveHostLocale()
+    let disposeLocale = null
+    try {
+      if (typeof ctx.i18n?.onLocaleChange === 'function') {
+        const off = ctx.i18n.onLocaleChange(locale => {
+          if (typeof locale === 'string' && locale) activeLocale = locale
+          else activeLocale = resolveHostLocale()
+        })
+        if (typeof off === 'function') disposeLocale = off
+      }
+    } catch {
+      // Older host without locale change subscription.
+    }
     try {
       ctx.i18n?.register?.({
-        en: EN_MESSAGES,
-        zh: ZH_MESSAGES,
-        'zh-CN': ZH_MESSAGES,
-        'zh-Hans': ZH_MESSAGES,
+        en: HOST_EN_MESSAGES,
+        zh: HOST_ZH_MESSAGES,
+        'zh-CN': HOST_ZH_MESSAGES,
+        'zh-Hans': HOST_ZH_MESSAGES,
       })
     } catch {
       // Older host without plugin i18n falls back to local English strings.
@@ -4116,6 +4803,7 @@ export default {
     ctx.onDispose?.(() => {
       styleEl?.remove?.()
       stopPolling()
+      try { disposeLocale?.() } catch { /* ignore */ }
     })
 
     ctx.register({

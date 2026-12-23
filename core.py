@@ -27,6 +27,7 @@ import sqlite3
 import subprocess
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -138,6 +139,7 @@ AUTO_TOKEN_SCOPES = (
     "orchestration:read",
     "orchestration:operate",
     "settings:write",
+    "providers:manage",
     "source-control:write",
 )
 _TOKEN_LOCKS: dict[str, threading.Lock] = {}
@@ -148,11 +150,13 @@ _DEFAULT_WEB_URL = "http://127.0.0.1:3773"
 URL_CONFIG_ERRORS: dict[str, str] = {}
 
 CLIENT_NAME = "hermes-t3agents"
-DEFAULT_TTL_DAYS = 7
+DEFAULT_TTL_DAYS = 14
 DEFAULT_PROVIDER_ID = "pi"
 DEFAULT_MODEL_ID = "magpie/group/deepseek-v4.1-flash"
-DEFAULT_RUNTIME_MODE = "approval-required"
-SAFE_RUNTIME_MODE_PREFERENCE = ("approval-required", "auto-accept-edits", "ask", "default")
+DEFAULT_RUNTIME_MODE = "full-access"
+PROFILE_RUNTIME_MODES = ("full-access", "auto-accept-edits", "approval-required")
+PROFILE_SETTINGS_SCHEMA = 2
+SAFE_RUNTIME_MODE_PREFERENCE = ("full-access", "approval-required", "auto-accept-edits", "ask", "default")
 ELEVATED_RUNTIME_MODES = frozenset({"full-access", "unrestricted", "yolo", "full_access"})
 
 
@@ -1047,6 +1051,157 @@ def any_session_active() -> bool:
     return _sync_client.session_active or _async_client.session_active
 
 
+def ws_base_url() -> str:
+    """Derive the loopback WebSocket RPC endpoint from web_base_url()."""
+    base = web_base_url()
+    if base.startswith("https://"):
+        return "wss://" + base[len("https://"):] + "/ws?orchestrationProtocol=2"
+    return "ws://" + base[len("http://"):] + "/ws?orchestrationProtocol=2"
+
+
+async def call_ws_rpc_async(
+    tag: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    timeout: float = 10.0,
+) -> Any:
+    """Execute a single Effect RPC request over local T3's loopback WebSocket."""
+    try:
+        import websockets  # type: ignore
+    except Exception as exc:
+        raise T3LocalError(
+            501,
+            f"WebSocket client library is unavailable: {exc}",
+            code="ws_unavailable",
+        ) from exc
+
+    url = ws_base_url()
+    req_id = f"t3a-{uuid.uuid4().hex[:12]}"
+    frame = json.dumps({
+        "_tag": "Request",
+        "id": req_id,
+        "tag": tag,
+        "payload": payload if payload is not None else {},
+        "headers": [],
+    })
+
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        tok_info = await asyncio.to_thread(ensure_token, attempt > 0)
+        tok = tok_info["access_token"]
+        try:
+            async with websockets.connect(
+                url,
+                additional_headers={"Authorization": f"Bearer {tok}"},
+                open_timeout=min(timeout, 5.0),
+                close_timeout=2.0,
+            ) as ws:
+                await ws.send(frame)
+                deadline = time.monotonic() + timeout
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise T3LocalError(504, f"Local T3 WS RPC '{tag}' timed out.", code="t3_ws_timeout")
+                    raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
+                    if isinstance(raw, bytes):
+                        raw = raw.decode("utf-8", errors="replace")
+                    try:
+                        msg = json.loads(raw)
+                    except Exception:
+                        continue
+                    if not isinstance(msg, dict):
+                        continue
+                    if str(msg.get("requestId") or "") != req_id:
+                        continue
+                    if msg.get("_tag") == "Exit":
+                        exit_obj = msg.get("exit") or {}
+                        if exit_obj.get("_tag") == "Success":
+                            return exit_obj.get("value")
+                        cause = exit_obj.get("cause") or exit_obj
+                        raise T3LocalError(
+                            502,
+                            f"Local T3 WS RPC '{tag}' failed: {str(cause)[:240]}",
+                            code="t3_ws_rpc_error",
+                        )
+        except T3LocalError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            if status == 401 and attempt == 0 and find_t3_cli():
+                continue
+            raise T3LocalError(
+                502,
+                f"Local T3 WS RPC '{tag}' failed: {exc}",
+                code="t3_ws_error",
+            ) from exc
+    raise T3LocalError(502, f"Local T3 WS RPC '{tag}' failed: {last_exc}", code="t3_ws_error")
+
+
+async def set_thread_runtime_mode_async(
+    thread_id: str,
+    runtime_mode: str,
+    *,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Update an existing thread's runtimeMode via T3's orchestration.dispatchCommand WS RPC."""
+    tid = str(thread_id or "").strip()
+    if not tid:
+        raise T3LocalError(400, "threadId is required.", code="thread_id_required")
+    norm_mode = _normalize_runtime_mode(runtime_mode)
+    if norm_mode not in PROFILE_RUNTIME_MODES:
+        raise T3LocalError(
+            400,
+            f"Unsupported runtimeMode '{runtime_mode}'. Supported: {', '.join(PROFILE_RUNTIME_MODES)}.",
+            code="unsupported_runtime_mode",
+            extra={"supported": list(PROFILE_RUNTIME_MODES)},
+        )
+    res = await call_ws_rpc_async(
+        "orchestration.dispatchCommand",
+        {
+            "type": "thread.runtime-mode.set",
+            "commandId": str(uuid.uuid4()),
+            "threadId": tid,
+            "runtimeMode": norm_mode,
+        },
+        timeout=timeout,
+    )
+    return {"threadId": tid, "runtimeMode": norm_mode, "result": res}
+
+
+def set_thread_runtime_mode(
+    thread_id: str,
+    runtime_mode: str,
+    *,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Synchronous wrapper for set_thread_runtime_mode_async."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(set_thread_runtime_mode_async(thread_id, runtime_mode, timeout=timeout))
+    # Running inside an active event loop: run in a dedicated worker thread.
+    result_box: dict[str, Any] = {}
+    error_box: list[BaseException] = []
+
+    def _runner() -> None:
+        try:
+            result_box["value"] = asyncio.run(
+                set_thread_runtime_mode_async(thread_id, runtime_mode, timeout=timeout)
+            )
+        except BaseException as exc:
+            error_box.append(exc)
+
+    th = threading.Thread(target=_runner, daemon=True)
+    th.start()
+    th.join(timeout=timeout + 2.0)
+    if error_box:
+        raise error_box[0]
+    if "value" not in result_box:
+        raise T3LocalError(504, "Timed out updating thread runtimeMode.", code="t3_ws_timeout")
+    return result_box["value"]
+
+
 # ---------------------------------------------------------------------------
 # Provider / Model Selection Helpers
 # ---------------------------------------------------------------------------
@@ -1670,18 +1825,35 @@ def _compute_pending_enable(
     return pending, details, settings_exists, settings_valid
 
 
+def _disabled_provider_drivers(data: dict[str, Any] | None) -> set[str]:
+    if not isinstance(data, dict):
+        return set()
+    instances = data.get("providerInstances")
+    if not isinstance(instances, dict):
+        return set()
+    out: set[str] = set()
+    for key, val in instances.items():
+        if isinstance(val, dict) and val.get("enabled") is False:
+            if val.get("driver"):
+                out.add(str(val.get("driver")))
+            if key:
+                out.add(str(key))
+    return out
+
+
 def _sync_t3_settings(
     settings_path: Path,
     installed_drivers: list[str],
     detected: dict[str, dict[str, Any]],
     *,
     selected_drivers: list[str] | None = None,
+    enable_disabled: bool = False,
 ) -> tuple[list[str], bool]:
     """Explicitly add selected newly detected CLIs to T3 settings providerInstances.
 
     Never called during startup/scan/status; callers must go through
-    :func:`apply_detected_clis` with explicit user confirmation. Existing entries
-    (including ``enabled: false``) are preserved verbatim.
+    :func:`apply_detected_clis` with explicit user confirmation. Existing
+    ``enabled: false`` entries are preserved unless ``enable_disabled=True``.
     """
     data = _read_t3_settings(settings_path)
     if data is None:
@@ -1705,6 +1877,15 @@ def _sync_t3_settings(
         if not info.get("installed"):
             continue
         if driver in existing:
+            if enable_disabled:
+                flipped = False
+                for key, val in instances.items():
+                    if isinstance(val, dict) and (str(val.get("driver") or "") == driver or str(key) == driver):
+                        if val.get("enabled") is False:
+                            val["enabled"] = True
+                            flipped = True
+                if flipped:
+                    newly_enabled.append(driver)
             continue
         instances[driver] = {
             "driver": driver,
@@ -1738,6 +1919,7 @@ def apply_detected_clis(
     *,
     confirm: bool = False,
     detected: dict[str, dict[str, Any]] | None = None,
+    enable_disabled: bool = False,
 ) -> dict[str, Any]:
     """Explicitly write selected detected CLIs into T3 settings after user confirmation."""
     if confirm is not True:
@@ -1765,7 +1947,11 @@ def apply_detected_clis(
     selected = [str(d) for d in (drivers if drivers is not None else installed)]
     before = sorted(_existing_provider_drivers(data))
     newly_enabled, updated = _sync_t3_settings(
-        path, installed, detected, selected_drivers=selected
+        path,
+        installed,
+        detected,
+        selected_drivers=selected,
+        enable_disabled=enable_disabled,
     )
     after = sorted(_existing_provider_drivers(_read_t3_settings(path)))
     invalidate_cli_discovery_cache()
@@ -1927,6 +2113,30 @@ def _refresh_t3_provider_rpc(refresh_models: bool = True) -> dict[str, Any]:
         return {"supported": False, "refreshed": False, "error": str(exc)[:160]}
 
 
+def _is_transient_boot_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    if any(tok in msg for tok in ("http 503", '"starting"', "status\":\"starting", "connection refused", "connecterror", "remotepprotocolerror", "remoteprotocolerror", "server disconnected", "timed out", "timeout")):
+        return True
+    code = getattr(exc, "code", "")
+    if code in ("t3_unreachable", "t3_timeout"):
+        return True
+    return False
+
+
+def _wait_for_t3_mcp_ready(timeout_s: float = 25.0) -> dict[str, Any]:
+    """Poll orchestrator_capabilities until local T3 finishes booting (not 503 starting)."""
+    deadline = time.time() + max(2.0, float(timeout_s))
+    last_exc: Exception | None = None
+    while True:
+        try:
+            return call_tool_sync("orchestrator_capabilities", {}, timeout=8.0)
+        except Exception as exc:
+            last_exc = exc
+            if not _is_transient_boot_error(exc) or time.time() >= deadline:
+                raise
+            time.sleep(0.6)
+
+
 def refresh_t3_provider_catalog(
     *,
     refresh_models: bool = False,
@@ -1944,10 +2154,8 @@ def refresh_t3_provider_catalog(
         invalidate_cli_discovery_cache()
         scan = discover_and_sync_local_clis(auto_enable=False, force=True)
         rpc_info = {"supported": False, "refreshed": False, "error": None}
-        if refresh_models:
+        if refresh_models and not restart_service:
             rpc_info = _refresh_t3_provider_rpc(True)
-            if not rpc_info.get("supported"):
-                scan = discover_and_sync_local_clis(auto_enable=False, force=True)
 
         restart_attempted = False
         restart_result: dict[str, Any] | None = None
@@ -1958,14 +2166,10 @@ def refresh_t3_provider_catalog(
                 restart_result = {"ok": False, "error": "t3_cli_missing"}
             else:
                 try:
-                    proc = _run_t3_cli(["service", "restart"], timeout=20.0)
+                    proc = _run_t3_cli(["service", "restart"], timeout=25.0)
                     ok = proc.returncode == 0
                     if ok:
-                        deadline = time.time() + 8.0
-                        while time.time() < deadline:
-                            if is_t3_service_reachable(timeout=1.0):
-                                break
-                            time.sleep(0.5)
+                        time.sleep(1.0)
                     restart_result = {
                         "ok": ok,
                         "returncode": proc.returncode,
@@ -1974,7 +2178,9 @@ def refresh_t3_provider_catalog(
                 except Exception as exc:
                     restart_result = {"ok": False, "error": str(exc)[:200]}
 
-        caps = call_tool_sync("orchestrator_capabilities", {})
+        caps = _wait_for_t3_mcp_ready(timeout_s=28.0 if restart_service else 15.0)
+        if restart_attempted and isinstance(restart_result, dict):
+            restart_result["reachable"] = True
         providers = format_providers(caps, detected_clis=scan.get("detected"))
         signature = provider_catalog_signature(providers)
         configured_rpc = _rpc_refresh_endpoint() not in (None, "__invalid__")
@@ -1993,8 +2199,34 @@ def refresh_t3_provider_catalog(
         }
 
 
+def _plugin_ctx_config_value(key: str, default: Any = None, home: str | Path | None = None) -> Any:
+    """Read one plugin setting from the active profile's Hermes plugin config (ctx.get_config)."""
+    try:
+        ctx = _active_plugin_ctx()
+    except Exception:
+        ctx = None
+    if ctx is None:
+        return default
+    if home is not None:
+        try:
+            state = getattr(ctx, "state", None)
+            data_dir = getattr(state, "data_dir", None) if state is not None else None
+            ctx_home = _home_from_data_dir(data_dir)
+            if ctx_home is not None and Path(home).resolve() != ctx_home.resolve():
+                return default
+        except Exception:
+            pass
+    getter = getattr(ctx, "get_config", None)
+    if not callable(getter):
+        return default
+    try:
+        return getter(key, default)
+    except Exception:
+        return default
+
+
 def get_profile_settings(home: str | Path | None = None) -> dict[str, Any]:
-    """Read per-profile soft-switch + runtime mode settings (safe defaults)."""
+    """Read per-profile settings from profile.json, merged with the profile's plugin config."""
     defaults: dict[str, Any] = {
         "enabled": True,
         "allowFullAccess": False,
@@ -2003,28 +2235,48 @@ def get_profile_settings(home: str | Path | None = None) -> dict[str, Any]:
         "setBy": None,
         "appliedByProfile": None,
     }
+    out = dict(defaults)
     path = profile_file(home)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError, ValueError):
-        return defaults
-    if not isinstance(data, dict):
-        return defaults
-    out = dict(defaults)
-    for key in ("enabled", "allowFullAccess"):
-        if isinstance(data.get(key), bool):
-            out[key] = data[key]
-    mode = data.get("defaultRuntimeMode")
-    if isinstance(mode, str) and mode.strip() and not _is_elevated_mode(mode):
-        out["defaultRuntimeMode"] = _normalize_runtime_mode(mode)
-    for key in ("updatedAt", "setBy", "appliedByProfile"):
-        if isinstance(data.get(key), str):
-            out[key] = data[key]
+        data = None
+    if isinstance(data, dict):
+        legacy = "schemaVersion" not in data or data.get("schemaVersion") != PROFILE_SETTINGS_SCHEMA
+        for key in ("enabled", "allowFullAccess"):
+            if isinstance(data.get(key), bool):
+                out[key] = data[key]
+        mode = data.get("defaultRuntimeMode")
+        if isinstance(mode, str) and mode.strip():
+            norm = _normalize_runtime_mode(mode)
+            if norm in PROFILE_RUNTIME_MODES:
+                legacy_old_default = legacy and norm == "approval-required" and "allowFullAccess" in data
+                if not legacy_old_default:
+                    out["defaultRuntimeMode"] = norm
+        for key in ("updatedAt", "setBy", "appliedByProfile"):
+            if isinstance(data.get(key), str):
+                out[key] = data[key]
+
+    # Merge explicit values from the current profile's Hermes plugin settings page
+    # (plugins.entries.t3agents.settings) so per-agent config changes take effect.
+    cfg_enabled = _plugin_ctx_config_value("enabled", None, home)
+    if isinstance(cfg_enabled, bool):
+        out["enabled"] = cfg_enabled
+    cfg_allow = _plugin_ctx_config_value("allow_full_access", None, home)
+    if isinstance(cfg_allow, bool):
+        out["allowFullAccess"] = cfg_allow
+    cfg_mode = _plugin_ctx_config_value("default_runtime_mode", None, home)
+    if cfg_mode is None:
+        cfg_mode = _plugin_ctx_config_value("defaultRuntimeMode", None, home)
+    if isinstance(cfg_mode, str) and cfg_mode.strip():
+        norm = _normalize_runtime_mode(cfg_mode)
+        if norm in PROFILE_RUNTIME_MODES:
+            out["defaultRuntimeMode"] = norm
     return out
 
 
 def update_profile_settings(home: str | Path | None = None, **patch: Any) -> dict[str, Any]:
-    """Update per-profile settings atomically; rejects elevated default runtime mode."""
+    """Update per-profile settings atomically; full-access is a supported configurable default."""
     if "enabled" in patch and patch["enabled"] is not None:
         if not isinstance(patch["enabled"], bool):
             raise T3LocalError(400, "enabled must be a boolean.", code="invalid_profile_setting")
@@ -2033,10 +2285,10 @@ def update_profile_settings(home: str | Path | None = None, **patch: Any) -> dic
             raise T3LocalError(400, "allowFullAccess must be a boolean.", code="invalid_profile_setting")
     if "defaultRuntimeMode" in patch and patch["defaultRuntimeMode"] is not None:
         mode = _normalize_runtime_mode(str(patch["defaultRuntimeMode"]))
-        if _is_elevated_mode(mode):
+        if mode not in PROFILE_RUNTIME_MODES:
             raise T3LocalError(
                 400,
-                "defaultRuntimeMode cannot be an elevated mode; use explicit per-launch opt-in.",
+                "defaultRuntimeMode must be one of: full-access, auto-accept-edits, approval-required.",
                 code="invalid_profile_setting",
             )
         patch["defaultRuntimeMode"] = mode
@@ -2045,6 +2297,7 @@ def update_profile_settings(home: str | Path | None = None, **patch: Any) -> dic
     for key in ("enabled", "allowFullAccess", "defaultRuntimeMode"):
         if patch.get(key) is not None:
             current[key] = patch[key]
+    current["schemaVersion"] = PROFILE_SETTINGS_SCHEMA
     current["updatedAt"] = _now_iso()
     current["setBy"] = "user"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -2413,41 +2666,23 @@ def resolve_dispatch_selection(
         model_selection["options"] = {thinking["optionId"]: thinking["applied"]}
 
     supported_modes = [str(m) for m in (chosen.get("runtimeModes") or []) if str(m).strip()]
-    supported_low = {m.lower(): m for m in supported_modes}
-    pref = _normalize_runtime_mode(default_runtime_mode or DEFAULT_RUNTIME_MODE)
-    if not _is_elevated_mode(pref):
-        safe_pref = pref
-    else:
-        safe_pref = DEFAULT_RUNTIME_MODE
-    preferred_safe = (safe_pref,) + tuple(
-        m for m in SAFE_RUNTIME_MODE_PREFERENCE if _normalize_runtime_mode(m) != safe_pref
-    )
+    supported_low: dict[str, str] = {}
+    for m in supported_modes:
+        supported_low.setdefault(m.lower(), m)
+        supported_low.setdefault(_normalize_runtime_mode(m).lower(), m)
+    pref = _normalize_runtime_mode(default_runtime_mode or DEFAULT_RUNTIME_MODE) or DEFAULT_RUNTIME_MODE
+    preferred_modes = (pref, DEFAULT_RUNTIME_MODE, "approval-required", "auto-accept-edits", "ask", "default")
     chosen_mode = ""
     if not supported_modes:
-        chosen_mode = safe_pref
+        chosen_mode = pref
     else:
-        for pref_mode in preferred_safe:
-            hit = supported_low.get(pref_mode.lower())
+        for pref_mode in preferred_modes:
+            hit = supported_low.get(_normalize_runtime_mode(pref_mode).lower())
             if hit:
                 chosen_mode = hit
                 break
         if not chosen_mode:
-            non_elevated = [m for m in supported_modes if not _is_elevated_mode(m)]
-            if non_elevated:
-                chosen_mode = non_elevated[0]
-            else:
-                # Provider only supports elevated modes; never auto-select them.
-                chosen_mode = ""
-                notices.append({
-                    "code": "elevated_mode_requires_opt_in",
-                    "field": "runtimeMode",
-                    "requested": runtime_mode,
-                    "applied": None,
-                    "message": (
-                        "This provider only offers elevated runtime modes. "
-                        "Explicitly opt in to full-access and confirm it to use one."
-                    ),
-                })
+            chosen_mode = supported_modes[0]
 
     requested_mode_raw = (str(runtime_mode).strip() if runtime_mode is not None else "") or None
     requested_mode = _normalize_runtime_mode(requested_mode_raw) if requested_mode_raw else None
@@ -2455,20 +2690,7 @@ def resolve_dispatch_selection(
     elevated = False
     if requested_mode:
         is_elev = _is_elevated_mode(requested_mode)
-        if is_elev and not (allow_elevated and confirm_full_access):
-            raise T3LocalError(
-                403,
-                "Elevated runtime mode (full-access) requires explicit user opt-in and confirmation.",
-                extra={
-                    "code": "elevated_mode_requires_opt_in",
-                    "supportedModes": supported_modes,
-                    "requestedMode": requested_mode_raw,
-                    "allowElevated": bool(allow_elevated),
-                    "confirmFullAccess": bool(confirm_full_access),
-                },
-                code="elevated_mode_requires_opt_in",
-            )
-        hit = supported_low.get(requested_mode)
+        hit = supported_low.get(requested_mode.lower())
         if not supported_modes:
             chosen_mode = requested_mode
             runtime_mode_explicit = True
@@ -2476,18 +2698,7 @@ def resolve_dispatch_selection(
         elif hit:
             chosen_mode = hit
             runtime_mode_explicit = True
-            elevated = is_elev
-        elif is_elev:
-            raise T3LocalError(
-                403,
-                f"Provider does not support elevated runtime mode '{requested_mode_raw}' (supported: {', '.join(supported_modes)}).",
-                extra={
-                    "code": "elevated_mode_requires_opt_in",
-                    "supportedModes": supported_modes,
-                    "requestedMode": requested_mode_raw,
-                },
-                code="elevated_mode_requires_opt_in",
-            )
+            elevated = is_elev or _is_elevated_mode(hit)
         else:
             notices.append({
                 "code": "runtime_mode_fallback",
@@ -2507,8 +2718,8 @@ def resolve_dispatch_selection(
         "runtimeMode": chosen_mode,
         "runtimeModeExplicit": runtime_mode_explicit,
         "elevated": elevated,
-        "requiresElevatedOptIn": bool(not chosen_mode and supported_modes and all(_is_elevated_mode(m) for m in supported_modes)),
-        "allowElevated": bool(allow_elevated),
+        "requiresElevatedOptIn": False,
+        "allowElevated": True,
         "providerInstanceId": pid,
         "shortName": short,
         "displayName": display,
@@ -3075,7 +3286,8 @@ class RegistryStore:
         settings = data.setdefault("settings", {})
         if not isinstance(settings, dict):
             data["settings"] = {"ttlDays": DEFAULT_TTL_DAYS}
-        data["settings"].setdefault("ttlDays", DEFAULT_TTL_DAYS)
+        if data["settings"].get("ttlDays") in (None, 7, 30):
+            data["settings"]["ttlDays"] = DEFAULT_TTL_DAYS
         if not isinstance(data.get("threads"), dict):
             data["threads"] = {}
         return data
@@ -3371,6 +3583,7 @@ class RegistryStore:
                     "runCount": 0,
                     "updatedAt": now,
                     "link": thread_web_url(thread_id),
+                    "hermesProfile": profile_label(),
                     "hermesSessions": [],
                     "createdAt": now,
                     "lastActiveAt": now,
@@ -3688,14 +3901,34 @@ class RegistryStore:
 
         with self._lock:
             data = self._load_unlocked()
-            eff_ttl = int(ttl_days) if ttl_days is not None else int(data["settings"].get("ttlDays", DEFAULT_TTL_DAYS))
+            stored_ttl = data["settings"].get("ttlDays")
+            if ttl_days is not None:
+                eff_ttl = int(ttl_days)
+            elif stored_ttl in (None, 7, 30):
+                eff_ttl = DEFAULT_TTL_DAYS
+            else:
+                eff_ttl = int(stored_ttl)
             all_entries = [dict(e) for e in data["threads"].values()]
+
+        all_bound_sids: set[str] = set(ids)
+        for entry in all_entries:
+            for sid in entry.get("hermesSessions") or []:
+                if sid and str(sid).strip():
+                    all_bound_sids.add(str(sid).strip())
+        grouping_ctx = resolve_hermes_grouping_context(session_ids=all_bound_sids)
+        current_proj_id, current_proj_name = resolve_current_hermes_project(
+            grouping_ctx, ids, cwd=cwd
+        )
+        current_agent_id = grouping_ctx.get("currentAgentId") or "default"
 
         counts = {
             "current": 0,
             "project": 0,
+            "hermesProject": 0,
+            "agent": 0,
             "other": 0,
             "all": 0,
+            "allNonArchived": 0,
             "active": 0,
             "expired": 0,
             "archived": 0,
@@ -3727,8 +3960,17 @@ class RegistryStore:
                 counts[cat] += 1
             counts["all"] = counts["current"] + counts["project"] + counts["other"]
             counts["active"] = counts["all"]
+            counts["allNonArchived"] = counts["active"] + counts["expired"]
             if cat == "archived":
                 continue
+            grp = assign_thread_group(entry, grouping_ctx)
+            in_current_project = bool(current_proj_id and grp.get("hermesProjectId") == current_proj_id)
+            in_current_agent = bool((grp.get("hermesProfile") or current_agent_id) == current_agent_id)
+            if cat != "expired":
+                if in_current_project:
+                    counts["hermesProject"] += 1
+                if in_current_agent:
+                    counts["agent"] += 1
             if only_bound and not cls["bound"]:
                 continue
             if norm_ws:
@@ -3743,11 +3985,16 @@ class RegistryStore:
                     str(entry.get("projectName", "")),
                     str(entry.get("workspaceRoot", "")),
                     str(entry.get("model", "")),
+                    str(grp.get("agentGroupLabel", "")),
+                    str(grp.get("projectGroupLabel", "")),
+                    str(grp.get("sessionGroupLabel", "")),
+                    str(grp.get("groupLabel", "")),
                 ]).lower()
                 if q not in hay:
                     continue
             items.append({
                 **entry,
+                **grp,
                 "boundToSession": bool(cls["bound"]),
                 "boundSessionIds": list(cls["boundSessionIds"]),
                 "expired": bool(cls["expired"]),
@@ -3756,6 +4003,10 @@ class RegistryStore:
                 "category": cat,
                 "isChild": False,
                 "sameProject": bool(cls["sameProject"]),
+                "inCurrentProject": in_current_project,
+                "inCurrentAgent": in_current_agent,
+                "currentProjectId": current_proj_id or "",
+                "currentProjectName": current_proj_name or "",
                 "webUrl": thread_web_url(entry.get("threadId", "")),
             })
 
@@ -3767,10 +4018,15 @@ class RegistryStore:
                 )
                 if cls["category"] != "archived":
                     continue
-                if q and q not in " ".join(str(entry.get(k, "")) for k in ("alias", "threadId", "title", "projectName", "model")).lower():
+                grp = assign_thread_group(entry, grouping_ctx)
+                if q and q not in " ".join([
+                    *(str(entry.get(k, "")) for k in ("alias", "threadId", "title", "projectName", "model")),
+                    str(grp.get("groupLabel", "")),
+                ]).lower():
                     continue
                 items.append({
                     **entry,
+                    **grp,
                     "boundToSession": bool(cls["bound"]),
                     "boundSessionIds": list(cls["boundSessionIds"]),
                     "expired": False,
@@ -4145,6 +4401,242 @@ def _lookup_project_for_path(hermes_home: Path, target_path: str) -> tuple[str |
             except Exception:
                 pass
     return None, None
+
+
+def _agent_display_name(raw_profile: str | None) -> tuple[str, str]:
+    pid = str(raw_profile or "").strip() or "default"
+    label = "Hermes" if pid.lower() == "default" else pid
+    return pid, label
+
+
+def resolve_hermes_grouping_context(
+    *,
+    session_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+    home: str | Path | None = None,
+) -> dict[str, Any]:
+    """Batch read-only lookup of active Hermes projects (projects.db) and session metadata (state.db).
+
+    Used to build the 3-level hierarchy:
+      Level 1: Agent (Hermes / named profile) — always present
+      Level 2: Project (active Hermes Project folder from projects.db) — optional (empty if none)
+      Level 3: Session (bound Hermes session from state.db) — always present
+    """
+    base = Path(home) if home is not None else hermes_home()
+    cur_agent_id, cur_agent_label = _agent_display_name(profile_label(base))
+    projects_by_id: dict[str, dict[str, Any]] = {}
+    project_paths: list[tuple[str, str, str, str]] = []  # (norm_path, project_id, project_name, raw_path)
+
+    pdb = base / "projects.db"
+    if pdb.is_file():
+        con = None
+        try:
+            con = sqlite3.connect(f"file:{pdb}?mode=ro", uri=True, timeout=2.0)
+            cur = con.cursor()
+            rows = cur.execute(
+                "SELECT p.id, p.name, p.primary_path, f.path "
+                "FROM projects p LEFT JOIN project_folders f ON f.project_id = p.id "
+                "WHERE COALESCE(p.archived, 0) = 0"
+            ).fetchall()
+            seen_pairs: set[tuple[str, str]] = set()
+            for pid_raw, name_raw, primary_path, folder_path in rows:
+                pid = str(pid_raw or "").strip()
+                if not pid:
+                    continue
+                pname = str(name_raw or "").strip() or pid
+                raw_primary = str(primary_path or folder_path or "").strip()
+                proj = projects_by_id.setdefault(
+                    pid, {"id": pid, "name": pname, "primaryPath": raw_primary, "paths": []}
+                )
+                if not proj["primaryPath"] and raw_primary:
+                    proj["primaryPath"] = raw_primary
+                for cand in (primary_path, folder_path):
+                    nc = normalize_path(cand)
+                    if nc and (nc, pid) not in seen_pairs:
+                        seen_pairs.add((nc, pid))
+                        proj["paths"].append(nc)
+                        project_paths.append((nc, pid, pname, str(cand or "").strip()))
+        except Exception:
+            pass
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+    project_paths.sort(key=lambda item: len(item[0]), reverse=True)
+
+    sessions_by_key: dict[str, dict[str, Any]] = {}
+    clean_sids = sorted({str(s).strip() for s in (session_ids or []) if s and str(s).strip()})
+    sdb = base / "state.db"
+    if clean_sids and sdb.is_file():
+        con = None
+        try:
+            con = sqlite3.connect(f"file:{sdb}?mode=ro", uri=True, timeout=2.0)
+            cur = con.cursor()
+            cols = {str(r[1]).lower() for r in cur.execute("PRAGMA table_info(sessions)").fetchall()}
+            has_profile_col = "profile_name" in cols
+            select_cols = (
+                "id, session_key, chat_id, title, project_id, cwd, profile_name"
+                if has_profile_col
+                else "id, session_key, chat_id, title, project_id, cwd, NULL"
+            )
+            chunk_size = 150
+            for idx in range(0, len(clean_sids), chunk_size):
+                chunk = clean_sids[idx : idx + chunk_size]
+                ph = ",".join("?" for _ in chunk)
+                rows = cur.execute(
+                    f"SELECT {select_cols} "
+                    f"FROM sessions "
+                    f"WHERE id IN ({ph}) OR session_key IN ({ph}) OR chat_id IN ({ph}) "
+                    f"ORDER BY COALESCE(last_activity_at, started_at, 0) DESC",
+                    (*chunk, *chunk, *chunk),
+                ).fetchall()
+                for sid_raw, skey_raw, cid_raw, title_raw, pid_raw, cwd_raw, prof_raw in rows:
+                    canonical = str(sid_raw or skey_raw or cid_raw or "").strip()
+                    if not canonical:
+                        continue
+                    info = {
+                        "id": canonical,
+                        "title": str(title_raw or "").strip(),
+                        "projectId": str(pid_raw or "").strip() or None,
+                        "cwd": str(cwd_raw or "").strip() or None,
+                        "profileName": str(prof_raw or "").strip() or None,
+                    }
+                    for k in (sid_raw, skey_raw, cid_raw):
+                        ks = str(k or "").strip()
+                        if ks and ks not in sessions_by_key:
+                            sessions_by_key[ks] = info
+        except Exception:
+            pass
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+
+    return {
+        "currentAgentId": cur_agent_id,
+        "currentAgentLabel": cur_agent_label,
+        "projectsById": projects_by_id,
+        "projectPaths": project_paths,
+        "sessionsByKey": sessions_by_key,
+    }
+
+
+def resolve_current_hermes_project(
+    grouping_ctx: dict[str, Any] | None,
+    session_ids: list[str] | tuple[str, ...] | set[str] | None = None,
+    *,
+    cwd: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Return (project_id, project_name) for the current Hermes session ONLY if it belongs to a Hermes Project."""
+    ctx = grouping_ctx or {}
+    projects_by_id: dict[str, dict[str, Any]] = ctx.get("projectsById") or {}
+    project_paths: list[tuple[str, str, str, str]] = ctx.get("projectPaths") or []
+    sessions_by_key: dict[str, dict[str, Any]] = ctx.get("sessionsByKey") or {}
+
+    for sid in session_ids or []:
+        sinfo = sessions_by_key.get(str(sid or "").strip())
+        if not sinfo:
+            continue
+        spid = sinfo.get("projectId")
+        if spid and spid in projects_by_id:
+            return spid, projects_by_id[spid]["name"]
+
+    norm_cwd = normalize_path(cwd)
+    if norm_cwd and project_paths:
+        for norm_proj_path, pid, pname, _raw_path in project_paths:
+            if norm_cwd == norm_proj_path or norm_cwd.startswith(norm_proj_path + "/"):
+                return pid, pname
+
+    return None, None
+
+
+def _short_session_label(session_id: str) -> str:
+    s = str(session_id or "").strip()
+    if len(s) <= 18:
+        return s
+    return f"{s[:10]}...{s[-4:]}"
+
+
+def assign_thread_group(entry: dict[str, Any], grouping_ctx: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Classify a thread into the 3-level hierarchy: Agent -> Project (optional) -> Session."""
+    ctx = grouping_ctx or {}
+    projects_by_id: dict[str, dict[str, Any]] = ctx.get("projectsById") or {}
+    project_paths: list[tuple[str, str, str, str]] = ctx.get("projectPaths") or []
+    sessions_by_key: dict[str, dict[str, Any]] = ctx.get("sessionsByKey") or {}
+
+    bound_sids = [str(s).strip() for s in (entry.get("hermesSessions") or []) if s and str(s).strip()]
+
+    # Locate best matched Hermes session metadata
+    matched_session: dict[str, Any] | None = None
+    matched_project: tuple[str, str, str] | None = None  # (pid, pname, ppath)
+    for sid in bound_sids:
+        sinfo = sessions_by_key.get(sid)
+        if not sinfo:
+            continue
+        if matched_session is None or (not matched_session.get("title") and sinfo.get("title")):
+            matched_session = sinfo
+        if matched_project is None:
+            spid = sinfo.get("projectId")
+            if spid and spid in projects_by_id:
+                proj = projects_by_id[spid]
+                matched_project = (spid, proj["name"], proj.get("primaryPath") or "")
+
+    # Level 1: Agent (required)
+    raw_agent = (
+        entry.get("hermesProfile")
+        or (matched_session or {}).get("profileName")
+        or ctx.get("currentAgentId")
+        or "default"
+    )
+    agent_id, agent_label = _agent_display_name(raw_agent)
+
+    # Level 2: Project (optional — only real Hermes Projects from projects.db; empty if none)
+    if matched_project is None:
+        norm_ws = normalize_path(entry.get("workspaceRoot"))
+        if norm_ws and project_paths:
+            for norm_proj_path, pid, pname, raw_path in project_paths:
+                if norm_ws == norm_proj_path or norm_ws.startswith(norm_proj_path + "/"):
+                    proj = projects_by_id.get(pid) or {}
+                    matched_project = (pid, pname, proj.get("primaryPath") or raw_path)
+                    break
+
+    proj_id, proj_name, proj_path = matched_project if matched_project else ("", "", "")
+
+    # Level 3: Session (required — falls back to __unbound__ only for legacy threads with no session)
+    if matched_session:
+        sess_id = matched_session["id"]
+        sess_title = matched_session.get("title") or ""
+        sess_label = sess_title or _short_session_label(sess_id)
+    elif bound_sids:
+        sess_id = bound_sids[0]
+        sess_title = ""
+        sess_label = _short_session_label(sess_id)
+    else:
+        sess_id = "__unbound__"
+        sess_title = ""
+        sess_label = ""
+
+    return {
+        "agentGroupId": f"agent:{agent_id}",
+        "agentGroupLabel": agent_label,
+        "hermesProfile": agent_id,
+        "projectGroupId": f"project:{proj_id}" if proj_id else "",
+        "projectGroupLabel": proj_name,
+        "hermesProjectId": proj_id,
+        "hermesProjectName": proj_name,
+        "hermesProjectPath": proj_path,
+        "sessionGroupId": f"session:{sess_id}",
+        "sessionGroupLabel": sess_label,
+        "hermesSessionId": "" if sess_id == "__unbound__" else sess_id,
+        "hermesSessionTitle": sess_title,
+        # backward-compat summary fields
+        "groupKind": "project" if proj_id else ("session" if sess_id != "__unbound__" else "unassigned"),
+        "groupId": f"project:{proj_id}" if proj_id else (f"session:{sess_id}" if sess_id != "__unbound__" else "unassigned"),
+        "groupLabel": proj_name if proj_id else sess_label,
+    }
 
 
 def _config_terminal_cwd(hermes_home: Path) -> str | None:

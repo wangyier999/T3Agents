@@ -26,7 +26,7 @@ metadata:
 All guidance below is public skill text (never hidden composer text).
 
 1. **Parse only scheduling metadata; never forward raw spoken instructions**: identify `agent` (engine token), `model`, `thinking_level`, `runtime_mode`, and `workspace`. If unsure about exact model IDs or thinking options, call `local_t3_providers(agent=...)`.
-   - Default runtime mode is `approval-required`. Select `full-access` only when the user explicitly asks for it AND confirms; pass `confirm_full_access=true` only after that explicit user confirmation. The profile setting `allow_full_access` must also be enabled.
+   - The default runtime mode for new sub-agents is the active agent profile's `default_runtime_mode` plugin setting, which defaults to `full-access` and can be changed per profile to `auto-accept-edits` or `approval-required` in Hermes plugin settings. Any runtime mode supported by the chosen engine (`full-access`, `auto-accept-edits`, `approval-required`) can be selected directly per dispatch; `full-access` does not require a separate `confirm_full_access` confirmation (the flag is accepted only for backward compatibility).
 2. **Write a clean, self-contained `message` for the sub-agent** (it has no parent chat history):
    - Include background, paths, constraints, expected output language/format, and the exact goal.
    - Require verifiable evidence for file/command changes (paths, exit codes, IDs, links).
@@ -81,4 +81,4 @@ When the user clicks **Distill** or asks to review a sub-agent transcript:
 
 - All network requests are restricted to loopback HTTP(S) endpoints. Non-loopback `T3AGENTS_MCP_URL` / `T3AGENTS_WEB_URL` values are rejected with a configuration error.
 - Authentication uses the optional profile-scoped `T3AGENTS_TOKEN` secret via Hermes `get_secret`, or a scoped local bearer token issued/renewed via the local `t3` CLI and stored only under the active profile's `plugin-data/t3agents/mcp-token.json` (0600). No Hermes MCP credential files, `.env` files, T3 secret files, or other tools' login state are read.
-- Profile soft switch: `GET/PUT /api/plugins/t3agents/profile` supports per-profile enable/disable and `allowFullAccess` (default false). Host per-profile enable/disable is controlled by `hermes plugins enable/disable t3agents -p <profile>`.
+- Per-agent-profile configuration: each Hermes agent profile can enable/disable T3Agents and set its own `default_runtime_mode` (`full-access`, `auto-accept-edits`, `approval-required`) through the plugin's `config_schema` (`enabled`, `default_runtime_mode`) in Hermes plugin settings; the backend merges `ctx.get_config` with per-profile `profile.json`. Host per-profile enable/disable is also controlled by `hermes plugins enable/disable t3agents -p <profile>`. `GET/PUT /api/plugins/t3agents/profile` remains available for legacy/API callers (`enabled`, `defaultRuntimeMode`; `allowFullAccess` is compatibility-only and no longer gates full-access).

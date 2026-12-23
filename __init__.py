@@ -45,8 +45,10 @@ from .core import (
     resolve_session_aliases,
     resolve_session_workspace,
     set_plugin_context,
+    set_thread_runtime_mode,
     suggest_task_alias_with_source,
     thread_web_url,
+    _normalize_runtime_mode,
     _UNSET as THINKING_UNSET,
 )
 
@@ -82,27 +84,12 @@ def _safe_discover(force: bool = False) -> dict[str, Any]:
         }
 
 
-def _allow_full_access(args: dict[str, Any] | None = None) -> bool:
-    try:
-        if bool(get_profile_settings().get("allowFullAccess")):
-            return True
-    except Exception:
-        pass
-    ctx = _PLUGIN_CTX
-    if ctx is not None and hasattr(ctx, "get_config"):
-        try:
-            if bool(ctx.get_config("allow_full_access", False)):
-                return True
-        except Exception:
-            pass
-    return False
-
-
-def _default_safe_runtime_mode() -> str:
+def _default_runtime_mode() -> str:
     try:
         mode = str(get_profile_settings().get("defaultRuntimeMode") or core.DEFAULT_RUNTIME_MODE)
-        if not core._is_elevated_mode(mode):
-            return mode
+        norm = core._normalize_runtime_mode(mode)
+        if norm in core.PROFILE_RUNTIME_MODES:
+            return norm
     except Exception:
         pass
     return core.DEFAULT_RUNTIME_MODE
@@ -404,9 +391,9 @@ def _handle_dispatch(args: dict[str, Any], **_kw) -> str:
             model=model or None,
             thinking_level=thinking_level,
             runtime_mode=runtime_mode or None,
-            allow_elevated=_allow_full_access(args),
+            allow_elevated=True,
             confirm_full_access=confirm_full_access,
-            default_runtime_mode=_default_safe_runtime_mode(),
+            default_runtime_mode=_default_runtime_mode(),
         )
         model_sel = selection["modelSelection"]
         chosen_mode = selection["runtimeMode"]
@@ -542,6 +529,10 @@ def _handle_configure(args: dict[str, Any], **_kw) -> str:
         if not isinstance(options, dict):
             options = None
 
+        runtime_mode_raw = _first_str(args, ("runtime_mode", "runtimeMode"), default="")
+        has_runtime_mode = bool(runtime_mode_raw)
+        requested_runtime_mode = _normalize_runtime_mode(runtime_mode_raw) if has_runtime_mode else ""
+
         current_cfg = call_tool_sync("t3_thread_configure", {"threadId": tid})
         providers: list[dict[str, Any]] = []
         try:
@@ -549,7 +540,8 @@ def _handle_configure(args: dict[str, Any], **_kw) -> str:
         except Exception:
             providers = []
 
-        has_mods = bool(agent or model or has_thinking or (options is not None and len(options) > 0))
+        has_model_mods = bool(agent or model or has_thinking or (options is not None and len(options) > 0))
+        has_mods = bool(has_model_mods or has_runtime_mode)
         if not has_mods:
             meta = dict(entry)
             meta["webUrl"] = meta.get("webUrl") or thread_web_url(tid)
@@ -557,15 +549,20 @@ def _handle_configure(args: dict[str, Any], **_kw) -> str:
             fields["readOnly"] = True
             return _json_ok(fields)
 
-        built = build_thread_configure_selection(
-            current_cfg,
-            providers,
-            agent=agent or None,
-            model=model or None,
-            thinking_level=(thinking_raw if has_thinking else THINKING_UNSET),
-            options=options,
-        )
-        call_tool_sync("t3_thread_configure", {"threadId": tid, "modelSelection": built["modelSelection"]})
+        if has_model_mods:
+            built = build_thread_configure_selection(
+                current_cfg,
+                providers,
+                agent=agent or None,
+                model=model or None,
+                thinking_level=(thinking_raw if has_thinking else THINKING_UNSET),
+                options=options,
+            )
+            call_tool_sync("t3_thread_configure", {"threadId": tid, "modelSelection": built["modelSelection"]})
+        if has_runtime_mode:
+            cur_mode = _normalize_runtime_mode(current_cfg.get("runtimeMode"))
+            if requested_runtime_mode != cur_mode:
+                set_thread_runtime_mode(tid, requested_runtime_mode)
         cfg_after = call_tool_sync("t3_thread_configure", {"threadId": tid})
 
         meta = dict(entry)
@@ -788,8 +785,8 @@ def _handle_providers(args: dict[str, Any], **_kw) -> str:
             try:
                 default_selection = resolve_dispatch_selection(
                     providers,
-                    allow_elevated=False,
-                    default_runtime_mode=_default_safe_runtime_mode(),
+                    allow_elevated=True,
+                    default_runtime_mode=_default_runtime_mode(),
                 )
             except T3LocalError:
                 default_selection = None
@@ -1076,8 +1073,8 @@ def _make_agent_command_handler(short: str):
             selection = resolve_dispatch_selection(
                 providers,
                 agent=short,
-                allow_elevated=False,
-                default_runtime_mode=_default_safe_runtime_mode(),
+                allow_elevated=True,
+                default_runtime_mode=_default_runtime_mode(),
             )
             if not message:
                 return f"Please provide a task for {selection.get('displayName')} (@t3-{selection.get('shortName')})."
@@ -1094,7 +1091,7 @@ def _make_agent_command_handler(short: str):
 _TOOLS: dict[str, tuple[Any, str, dict[str, Any], list[str]]] = {
     "local_t3_dispatch": (
         _handle_dispatch,
-        "Dispatch a new local T3 Code sub-agent (agent token such as pi/cc/codex/agy, model, thinking level) or reuse an existing alias. Defaults to Pi when ready, a safe approval-required runtime mode, and a short task alias derived from title/message; full-access requires explicit user opt-in and confirm_full_access=true. Omitted workspace binds to the current session's Hermes project/workspace automatically.",
+        "Dispatch a new local T3 Code sub-agent (agent token such as pi/cc/codex/agy, model, thinking level) or reuse an existing alias. Defaults to Pi when ready, the profile default runtime mode (full-access by default; change default_runtime_mode in plugin settings per profile), and a short task alias derived from title/message. Any runtime mode supported by the chosen engine can be selected directly. Omitted workspace binds to the current session's Hermes project/workspace automatically.",
         {
             "message": {"type": "string", "description": "Self-contained task prompt for the sub-agent (no scheduling meta-instructions)."},
             "alias": {"type": "string", "description": "Optional short task alias (2-3 lowercase kebab-case words, <=16 chars, no engine/model noise). Leave empty to let the backend derive one; explicit @t3:<alias> reuses only when reuse=true or title is omitted."},
@@ -1111,8 +1108,8 @@ _TOOLS: dict[str, tuple[Any, str, dict[str, Any], list[str]]] = {
             "hermes_session_id": {"type": "string", "description": "Optional Hermes session ID (aliases are merged automatically)."},
             "hermes_session_ids": {"type": "array", "items": {"type": "string"}, "description": "Optional list of Hermes session alias IDs."},
             "title": {"type": "string", "description": "Optional thread title (cleaned if omitted)."},
-            "runtime_mode": {"type": "string", "description": "Optional runtime mode; defaults to approval-required. full-access requires profile allow_full_access plus confirm_full_access=true."},
-            "confirm_full_access": {"type": "boolean", "description": "Explicit user confirmation required before selecting an elevated runtime mode such as full-access."},
+            "runtime_mode": {"type": "string", "description": "Optional runtime mode (full-access, auto-accept-edits, approval-required); defaults to the profile default_runtime_mode (full-access by default). Any mode supported by the engine can be selected directly."},
+            "confirm_full_access": {"type": "boolean", "description": "Compatibility-only flag retained for old callers; full-access no longer requires per-launch confirmation."},
             "wait": {"type": "boolean", "description": "Wait for this turn and read the reply/status, default true."},
             "timeout_ms": {"type": "integer", "description": "Wait timeout in milliseconds (max 45000), default 45000."},
         },
@@ -1120,7 +1117,7 @@ _TOOLS: dict[str, tuple[Any, str, dict[str, Any], list[str]]] = {
     ),
     "local_t3_configure": (
         _handle_configure,
-        "Inspect or update an existing local T3 sub-agent (@t3:<alias>, alias, or threadId): model, thinking level, agent, and merged model options. Omitting changes is read-only; unsupported explicit values return 400 with supported values.",
+        "Inspect or update an existing local T3 sub-agent (@t3:<alias>, alias, or threadId): model, thinking level, agent, runtime permission mode, and merged model options. Omitting changes is read-only; unsupported explicit values return 400 with supported values.",
         {
             "target": {"type": "string", "description": "Sub-agent reference: @t3:<alias>, alias, or threadId."},
             "agent": {"type": "string", "description": "Optional switch agent (pi/cc/codex/agy...)."},
@@ -1128,6 +1125,8 @@ _TOOLS: dict[str, tuple[Any, str, dict[str, Any], list[str]]] = {
             "model": {"type": "string", "description": "Optional target model ID."},
             "thinking_level": {"type": "string", "description": "Optional thinking level; empty string or null clears thinking."},
             "thinkingLevel": {"type": "string", "description": "CamelCase alias of thinking_level."},
+            "runtime_mode": {"type": "string", "description": "Optional runtime permission mode (full-access, auto-accept-edits, approval-required)."},
+            "runtimeMode": {"type": "string", "description": "CamelCase alias of runtime_mode."},
             "options": {"type": "object", "description": "Optional extra modelSelection.options merged with current options."},
         },
         ["target"],

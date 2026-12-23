@@ -1,7 +1,7 @@
 {
   "name": "t3agents",
   "label": "T3Agents",
-  "description": "Manage locally installed third-party coding agents in Hermes via the local loopback T3 Code service, with per-task model/thinking control, profile-isolated state, explicit full-access opt-in, visible read-only distillation proposals, and English-default i18n.",
+  "description": "Manage locally installed third-party coding agents in Hermes via the local loopback T3 Code service, with per-task model/thinking control, per-agent-profile enable and default_runtime_mode settings, visible read-only distillation proposals, and English-default i18n. New sub-agents default to full-access, changeable per profile or per launch.",
   "version": "0.10.0",
   "icon": "Bot",
   "tab": {

@@ -130,7 +130,7 @@ def _provider_payload(
         try:
             default_selection = core.resolve_dispatch_selection(
                 providers,
-                allow_elevated=False,
+                allow_elevated=True,
                 default_runtime_mode=str(settings.get("defaultRuntimeMode") or core.DEFAULT_RUNTIME_MODE),
             )
         except core.T3LocalError:
@@ -540,23 +540,30 @@ async def _providers_scan_impl(request: Request, *, force_apply: bool = False) -
         body = await _json(request)
         apply = force_apply or bool(body.get("apply", False))
         confirm = bool(body.get("confirm", False))
+        enable_disabled = bool(body.get("enableDisabled", False))
         drivers = body.get("drivers")
         if drivers is not None and not isinstance(drivers, list):
             drivers = [str(drivers)]
         applied_result = None
         scan = await asyncio.to_thread(_safe_discover, True)
         if apply:
+            default_targets = (
+                (scan.get("installedDrivers") or [])
+                if enable_disabled
+                else (scan.get("pendingEnable") or [])
+            )
             applied_result = await asyncio.to_thread(
                 core.apply_detected_clis,
                 None,
-                [str(d) for d in (drivers if drivers is not None else (scan.get("pendingEnable") or []))],
+                [str(d) for d in (drivers if drivers is not None else default_targets)],
                 confirm=confirm,
                 detected=scan.get("detected"),
+                enable_disabled=enable_disabled,
             )
             if applied_result.get("settingsUpdated"):
-                await asyncio.sleep(1.0)
+                await asyncio.sleep(1.2)
             scan = await asyncio.to_thread(_safe_discover, True)
-        caps = await core.call_tool_async("orchestrator_capabilities", {})
+        caps = await asyncio.to_thread(core._wait_for_t3_mcp_ready, 15.0)
         providers = core.format_providers(caps, detected_clis=scan.get("detected"))
         return {
             "ok": True,
@@ -802,7 +809,11 @@ async def post_thread_configure(request: Request):
         if has_thinking:
             thinking_level = body.get("thinkingLevel") if "thinkingLevel" in body else body.get("thinking_level")
         options = body.get("options") if isinstance(body.get("options"), dict) else None
-        has_mods = bool(agent or model or has_thinking or (options is not None and len(options) > 0))
+        runtime_mode_raw = body.get("runtimeMode") if "runtimeMode" in body else body.get("runtime_mode")
+        has_runtime_mode = isinstance(runtime_mode_raw, str) and bool(runtime_mode_raw.strip())
+        requested_runtime_mode = core._normalize_runtime_mode(runtime_mode_raw) if has_runtime_mode else ""
+        has_model_mods = bool(agent or model or has_thinking or (options is not None and len(options) > 0))
+        has_mods = bool(has_model_mods or has_runtime_mode)
 
         if not has_mods:
             cfg = await core.call_tool_async("t3_thread_configure", {"threadId": real_tid})
@@ -812,18 +823,23 @@ async def post_thread_configure(request: Request):
         scan = _safe_discover(force=False)
         providers = core.format_providers(caps, detected_clis=scan.get("detected"))
         current_cfg = await core.call_tool_async("t3_thread_configure", {"threadId": real_tid})
-        built = core.build_thread_configure_selection(
-            current_cfg,
-            providers,
-            agent=agent or None,
-            model=model or None,
-            thinking_level=thinking_level,
-            options=options,
-        )
-        await core.call_tool_async(
-            "t3_thread_configure",
-            {"threadId": real_tid, "modelSelection": built["modelSelection"]},
-        )
+        if has_model_mods:
+            built = core.build_thread_configure_selection(
+                current_cfg,
+                providers,
+                agent=agent or None,
+                model=model or None,
+                thinking_level=thinking_level,
+                options=options,
+            )
+            await core.call_tool_async(
+                "t3_thread_configure",
+                {"threadId": real_tid, "modelSelection": built["modelSelection"]},
+            )
+        if has_runtime_mode:
+            cur_mode = core._normalize_runtime_mode(current_cfg.get("runtimeMode"))
+            if requested_runtime_mode != cur_mode:
+                await core.set_thread_runtime_mode_async(real_tid, requested_runtime_mode)
         cfg_after = await core.call_tool_async("t3_thread_configure", {"threadId": real_tid})
 
         meta = dict(entry) if entry else {"threadId": real_tid, "alias": real_tid}
@@ -885,7 +901,7 @@ async def post_thread_launch(request: Request):
             model=model or None,
             thinking_level=thinking_level or None,
             runtime_mode=runtime_mode or None,
-            allow_elevated=bool(settings.get("allowFullAccess", False)),
+            allow_elevated=True,
             confirm_full_access=confirm_full_access,
             default_runtime_mode=str(settings.get("defaultRuntimeMode") or core.DEFAULT_RUNTIME_MODE),
         )

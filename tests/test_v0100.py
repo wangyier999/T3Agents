@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -220,39 +221,103 @@ class RuntimeModeTests(unittest.TestCase):
             core.reset_profile_home(tok)
         self.tmp.cleanup()
 
-    def test_safe_default_and_elevated_opt_in(self):
-        providers = [core.format_providers({"providers": [_provider()]})]
-        sel = core.resolve_dispatch_selection(providers[0])
-        self.assertEqual(sel["runtimeMode"], "approval-required")
-        self.assertFalse(sel["elevated"])
-        with self.assertRaises(core.T3LocalError) as ctx:
-            core.resolve_dispatch_selection(providers[0], runtime_mode="full-access")
-        self.assertEqual(ctx.exception.status_code, 403)
-        self.assertEqual(ctx.exception.code, "elevated_mode_requires_opt_in")
-        with self.assertRaises(core.T3LocalError):
-            core.resolve_dispatch_selection(providers[0], runtime_mode="full-access", allow_elevated=True)
-        sel2 = core.resolve_dispatch_selection(
-            providers[0], runtime_mode="full-access", allow_elevated=True, confirm_full_access=True
-        )
+    def test_default_full_access_and_free_selection(self):
+        self.assertEqual(core.DEFAULT_RUNTIME_MODE, "full-access")
+        providers = core.format_providers({"providers": [_provider()]})
+        sel = core.resolve_dispatch_selection(providers)
+        self.assertEqual(sel["runtimeMode"], "full-access")
+        self.assertTrue(sel["elevated"])
+        self.assertFalse(sel["requiresElevatedOptIn"])
+        # full-access can be selected directly without allow_elevated / confirm_full_access
+        sel2 = core.resolve_dispatch_selection(providers, runtime_mode="full-access")
         self.assertEqual(sel2["runtimeMode"], "full-access")
+        self.assertTrue(sel2["runtimeModeExplicit"])
         self.assertTrue(sel2["elevated"])
+        sel3 = core.resolve_dispatch_selection(providers, runtime_mode="approval-required")
+        self.assertEqual(sel3["runtimeMode"], "approval-required")
+        self.assertFalse(sel3["elevated"])
+        # compatibility signature: passing False for old gates no longer blocks
+        sel4 = core.resolve_dispatch_selection(
+            providers,
+            runtime_mode="full-access",
+            allow_elevated=False,
+            confirm_full_access=False,
+        )
+        self.assertEqual(sel4["runtimeMode"], "full-access")
+        # profile default controls implicit selection
+        sel5 = core.resolve_dispatch_selection(providers, default_runtime_mode="approval-required")
+        self.assertEqual(sel5["runtimeMode"], "approval-required")
+        sel6 = core.resolve_dispatch_selection(providers, default_runtime_mode="auto-accept-edits")
+        self.assertEqual(sel6["runtimeMode"], "auto-accept-edits")
+        # unsupported explicit mode falls back with a notice instead of 403
+        sel7 = core.resolve_dispatch_selection(providers, runtime_mode="bogus-mode")
+        self.assertEqual(sel7["runtimeMode"], "full-access")
+        self.assertTrue(any(n.get("code") == "runtime_mode_fallback" for n in sel7.get("fallbackNotices") or []))
 
-    def test_only_elevated_provider_not_auto_selected(self):
+    def test_only_elevated_provider_uses_full_access_default(self):
         p = core.format_providers({"providers": [_provider(runtime_modes=["full-access"])]})
-        # format_providers returns list; runtimeModes preserved
         sel = core.resolve_dispatch_selection(p)
-        self.assertEqual(sel["runtimeMode"], "")
-        self.assertTrue(sel["requiresElevatedOptIn"])
+        self.assertEqual(sel["runtimeMode"], "full-access")
+        self.assertTrue(sel["elevated"])
+        self.assertFalse(sel["requiresElevatedOptIn"])
 
-    def test_profile_settings_soft_switch_and_full_access(self):
+    def test_profile_settings_and_configurable_default(self):
         self.assertTrue(core.is_profile_enabled())
+        self.assertEqual(core.get_profile_settings()["defaultRuntimeMode"], "full-access")
         core.update_profile_settings(enabled=False)
         self.assertFalse(core.is_profile_enabled())
-        core.update_profile_settings(enabled=True, allowFullAccess=True)
-        self.assertTrue(core.is_profile_enabled())
-        self.assertTrue(core.get_profile_settings()["allowFullAccess"])
+        core.update_profile_settings(enabled=True, defaultRuntimeMode="approval-required")
+        self.assertEqual(core.get_profile_settings()["defaultRuntimeMode"], "approval-required")
+        core.update_profile_settings(defaultRuntimeMode="auto-accept-edits")
+        self.assertEqual(core.get_profile_settings()["defaultRuntimeMode"], "auto-accept-edits")
+        core.update_profile_settings(defaultRuntimeMode="full-access")
+        self.assertEqual(core.get_profile_settings()["defaultRuntimeMode"], "full-access")
+        # legacy allowFullAccess compatibility field no longer gates full-access
+        core.update_profile_settings(allowFullAccess=False)
+        providers = core.format_providers({"providers": [_provider()]})
+        sel = core.resolve_dispatch_selection(providers, runtime_mode="full-access")
+        self.assertEqual(sel["runtimeMode"], "full-access")
         with self.assertRaises(core.T3LocalError):
-            core.update_profile_settings(defaultRuntimeMode="full-access")
+            core.update_profile_settings(defaultRuntimeMode="bogus-mode")
+
+    def test_profile_settings_merge_plugin_config(self):
+        path = core.profile_file(self.home)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "schemaVersion": 2,
+            "enabled": True,
+            "defaultRuntimeMode": "approval-required",
+        }), encoding="utf-8")
+
+        class FakeCtx:
+            def __init__(self, values):
+                self.values = values
+
+            def get_config(self, key, default=None):
+                return self.values.get(key, default)
+
+        prev = core._active_plugin_ctx()
+        core.set_plugin_context(FakeCtx({"enabled": False, "default_runtime_mode": "auto-accept-edits"}))
+        try:
+            settings = core.get_profile_settings(self.home)
+            self.assertFalse(settings["enabled"])
+            self.assertEqual(settings["defaultRuntimeMode"], "auto-accept-edits")
+        finally:
+            core.set_plugin_context(prev)
+        settings = core.get_profile_settings(self.home)
+        self.assertTrue(settings["enabled"])
+        self.assertEqual(settings["defaultRuntimeMode"], "approval-required")
+
+    def test_legacy_profile_json_default_migrates_to_full_access(self):
+        path = core.profile_file(self.home)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "enabled": True,
+            "allowFullAccess": False,
+            "defaultRuntimeMode": "approval-required",
+        }), encoding="utf-8")
+        settings = core.get_profile_settings(self.home)
+        self.assertEqual(settings["defaultRuntimeMode"], "full-access")
 
 
 class SettingsWriteTests(unittest.TestCase):
@@ -294,6 +359,26 @@ class SettingsWriteTests(unittest.TestCase):
             data = json.loads(self.settings_path.read_text(encoding="utf-8"))
             self.assertEqual(data["providerInstances"]["pi"]["enabled"], True)
             self.assertEqual(data["providerInstances"]["codex"]["enabled"], False)
+
+            applied_all = core.apply_detected_clis(
+                self.settings_path, ["pi", "codex"], confirm=True, detected=detected, enable_disabled=True
+            )
+            self.assertEqual(applied_all["newlyEnabled"], ["codex"])
+            data2 = json.loads(self.settings_path.read_text(encoding="utf-8"))
+            self.assertEqual(data2["providerInstances"]["codex"]["enabled"], True)
+
+    def test_wait_for_t3_mcp_ready_retries_starting_503(self):
+        calls = {"n": 0}
+        def fake_call(tool, args, timeout=8.0):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise core.T3LocalError(502, 'Local T3 HTTP 503: {"status":"starting","migration":null}', code="t3_http_error")
+            return {"providers": []}
+        with mock.patch.object(core, "call_tool_sync", side_effect=fake_call), \
+             mock.patch.object(core.time, "sleep", return_value=None):
+            res = core._wait_for_t3_mcp_ready(timeout_s=5.0)
+            self.assertEqual(res, {"providers": []})
+            self.assertEqual(calls["n"], 3)
 
 
 class AliasAndResolutionTests(unittest.TestCase):
@@ -520,9 +605,90 @@ class VersionAndMetadataTests(unittest.TestCase):
         plugin_yaml = (root / "plugin.yaml").read_text(encoding="utf-8")
         self.assertIn("type: string", plugin_yaml)
         self.assertNotIn("type: enum", plugin_yaml)
+        self.assertIn("default: full-access", plugin_yaml)
+        self.assertNotIn("allow_full_access:", plugin_yaml)
         readme = (root / "README.md").read_text(encoding="utf-8")
         self.assertIn("loopback", readme.lower())
         self.assertNotIn("legacy_mcp", readme)
+        self.assertIn("default_runtime_mode", readme)
+        skill = (root / "skills/t3agents/SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("default_runtime_mode", skill)
+
+    def test_privacy_and_banned_strings(self):
+        root = Path(__file__).resolve().parent.parent
+        shipped = (
+            "core.py", "__init__.py", "dashboard/plugin_api.py", "desktop/plugin.js",
+            "plugin.yaml", "README.md", "dashboard/manifest.json", "skills/t3agents/SKILL.md",
+        )
+        banned = re.compile(
+            r"mcp-tokens|T3-code-cli\.json|legacy_mcp|dangerouslySetInnerHTML|react-dom|window\.hermesDesktop"
+        )
+        for rel in shipped:
+            text = (root / rel).read_text(encoding="utf-8")
+            self.assertNotIn("C:\\Users\\", text, rel)
+            self.assertNotIn("{{PERSON_", text, rel)
+            self.assertNotIn("t3local", text, rel)
+            self.assertIsNone(banned.search(text), rel)
+        js = (root / "desktop/plugin.js").read_text(encoding="utf-8")
+        zh_start = js.index("const ZH_MESSAGES = {")
+        zh_end = js.index("const STATUS_COLORS = {")
+        outside = js[:zh_start] + js[zh_end:]
+        self.assertIsNone(re.search(r"[\u4e00-\u9fff]", outside), "CJK outside ZH_MESSAGES")
+
+    def test_hermes_project_or_session_grouping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "profiles" / "agentG"
+            home.mkdir(parents=True)
+            pdb = home / "projects.db"
+            con = sqlite3.connect(pdb)
+            con.execute("CREATE TABLE projects (id TEXT, name TEXT, primary_path TEXT, archived INTEGER)")
+            con.execute("CREATE TABLE project_folders (project_id TEXT, path TEXT, is_primary INTEGER, added_at REAL)")
+            con.execute("INSERT INTO projects VALUES ('p-alpha', 'Alpha App', 'D:/work/alpha', 0)")
+            con.execute("INSERT INTO project_folders VALUES ('p-alpha', 'D:/work/alpha', 1, 1.0)")
+            con.commit()
+            con.close()
+
+            sdb = home / "state.db"
+            con = sqlite3.connect(sdb)
+            con.execute("CREATE TABLE sessions (id TEXT, session_key TEXT, chat_id TEXT, title TEXT, project_id TEXT, cwd TEXT, last_activity_at REAL, started_at REAL)")
+            con.execute("INSERT INTO sessions VALUES ('s-proj', 'k-proj', 'c-proj', 'Alpha Chat', 'p-alpha', 'D:/work/alpha', 100.0, 90.0)")
+            con.execute("INSERT INTO sessions VALUES ('s-solo', 'k-solo', 'c-solo', 'Solo Debug Chat', NULL, 'D:/random/dir', 200.0, 190.0)")
+            con.commit()
+            con.close()
+
+            ctx = core.resolve_hermes_grouping_context(session_ids={"s-proj", "s-solo"}, home=home)
+            g_proj_by_sid = core.assign_thread_group({"hermesSessions": ["s-proj"], "workspaceRoot": "D:/other"}, ctx)
+            self.assertEqual(g_proj_by_sid["agentGroupLabel"], "agentG")
+            self.assertEqual(g_proj_by_sid["projectGroupLabel"], "Alpha App")
+            self.assertEqual(g_proj_by_sid["hermesProjectPath"], "D:/work/alpha")
+            self.assertEqual(g_proj_by_sid["sessionGroupLabel"], "Alpha Chat")
+            self.assertEqual(g_proj_by_sid["groupKind"], "project")
+
+            g_proj_by_ws = core.assign_thread_group({"hermesSessions": [], "workspaceRoot": "D:/work/alpha/sub"}, ctx)
+            self.assertEqual(g_proj_by_ws["projectGroupLabel"], "Alpha App")
+            self.assertEqual(g_proj_by_ws["groupKind"], "project")
+
+            g_sess = core.assign_thread_group({"hermesSessions": ["s-solo"], "workspaceRoot": "D:/random/dir"}, ctx)
+            self.assertEqual(g_sess["projectGroupLabel"], "")
+            self.assertEqual(g_sess["sessionGroupLabel"], "Solo Debug Chat")
+            self.assertEqual(g_sess["groupKind"], "session")
+
+            g_unassigned = core.assign_thread_group({"hermesSessions": [], "workspaceRoot": "D:/random/dir"}, ctx)
+            self.assertEqual(g_unassigned["projectGroupLabel"], "")
+            self.assertEqual(g_unassigned["groupKind"], "unassigned")
+
+            cur_pid, cur_pname = core.resolve_current_hermes_project(ctx, ["s-proj"], cwd="D:/other")
+            self.assertEqual((cur_pid, cur_pname), ("p-alpha", "Alpha App"))
+            solo_pid, solo_pname = core.resolve_current_hermes_project(ctx, ["s-solo"], cwd="D:/random/dir")
+            self.assertEqual((solo_pid, solo_pname), (None, None))
+
+    def test_unified_14_day_ttl(self):
+        self.assertEqual(core.DEFAULT_TTL_DAYS, 14)
+
+    def test_ws_base_url_loopback(self):
+        url = core.ws_base_url()
+        self.assertTrue(url.startswith("ws://127.0.0.1:") or url.startswith("wss://127.0.0.1:") or url.startswith("ws://localhost"))
+        self.assertIn("orchestrationProtocol=2", url)
 
 
 if __name__ == "__main__":
