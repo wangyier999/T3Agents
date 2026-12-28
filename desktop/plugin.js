@@ -75,10 +75,14 @@ const EN_MESSAGES = {
   'panel.empty_other': 'No matching T3Agents sub-agents.',
   'panel.mention': 'Mention',
   'panel.archive': 'Archive',
+  'panel.delete': 'Delete',
   'panel.view': 'View',
   'panel.archiving': 'Archiving...',
+  'panel.deleting': 'Deleting...',
   'panel.mention_title': alias => `Mention @t3:${alias} (insert into main composer)`,
   'panel.archive_title': 'Archive this thread',
+  'panel.delete_title': 'Delete this thread from T3',
+  'panel.delete_confirm': alias => `Delete sub-agent @t3:${alias} permanently from T3 Code?`,
   'panel.view_title': 'View conversation',
   'panel.badge_needs_setup': 'Setup needed',
   'panel.ttl_label': ttl => `TTL ${ttl}d`,
@@ -323,10 +327,14 @@ const ZH_MESSAGES = {
   'panel.empty_other': '暂无匹配的 T3Agents 子 Agent。',
   'panel.mention': '点名',
   'panel.archive': '归档',
+  'panel.delete': '删除',
   'panel.view': '查看',
   'panel.archiving': '归档中…',
+  'panel.deleting': '删除中…',
   'panel.mention_title': alias => `点名 @t3:${alias}（插入主输入框）`,
   'panel.archive_title': '归档该线程',
+  'panel.delete_title': '从 T3 中永久删除该对话',
+  'panel.delete_confirm': alias => `确定从 T3 Code 中永久删除子 Agent @t3:${alias} 吗？`,
   'panel.view_title': '查看对话',
   'panel.badge_needs_setup': '需配置',
   'panel.ttl_label': ttl => `TTL ${ttl}天`,
@@ -1466,6 +1474,9 @@ const T3L_CSS = `
 .t3l-page-row[data-active="true"] { background:color-mix(in srgb, var(--ui-accent) 10%, transparent); }
 .t3l-page-row-head { display:flex; align-items:center; gap:7px; width:100%; min-width:0; overflow:hidden; }
 .t3l-page-row-title { flex:1 1 0%; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12.5px; font-weight:500; color:var(--ui-text-primary); }
+.t3l-page-row-del { width:22px; height:22px; flex-shrink:0; opacity:0; transition:opacity 120ms ease, color 120ms ease, background 120ms ease; }
+.t3l-page-row:hover .t3l-page-row-del, .t3l-page-row[data-active="true"] .t3l-page-row-del, .t3l-page-row-del:focus-visible { opacity:1; }
+.t3l-page-row-del:hover:not(:disabled) { color:var(--ui-red, #e06c75); }
 .t3l-page-row-meta { display:flex; align-items:center; gap:6px; width:100%; min-width:0; padding-left:33px; font-size:11px; color:var(--ui-text-tertiary); overflow:hidden; }
 .t3l-page-row-model { flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .t3l-directive-card { margin:6px 0; max-width:560px; border-radius:12px; border:1px solid var(--ui-stroke-secondary); background:color-mix(in srgb, var(--ui-text-primary) 3%, transparent); padding:10px 12px; display:flex; align-items:center; gap:10px; }
@@ -1891,6 +1902,21 @@ const storeActions = {
   async archiveThread(threadId) {
     if (!threadId) return null
     const res = await api('/thread/archive', {
+      method: 'POST',
+      body: JSON.stringify({ threadId }),
+    })
+    const stack = storeState.drawerStack || []
+    if (stack.includes(threadId)) {
+      setStore({ drawerStack: stack.filter(id => id !== threadId) })
+    }
+    notify('success', tr('notify.success'))
+    await refreshThreads({ force: true })
+    await refreshMeta()
+    return res
+  },
+  async deleteThread(threadId) {
+    if (!threadId) return null
+    const res = await api('/thread/delete', {
       method: 'POST',
       body: JSON.stringify({ threadId }),
     })
@@ -4051,12 +4077,13 @@ function ComposerMenuPanel() {
 
   const notifyError = e => notify('error', localizedError(e, t))
 
-  const archiveThread = async threadId => {
+  const deleteThread = async (threadId, alias) => {
     if (!threadId || archivingRef.current) return
+    if (typeof window !== 'undefined' && !window.confirm(t('panel.delete_confirm', alias || threadId))) return
     archivingRef.current = threadId
     setArchivingId(threadId)
     try {
-      await storeActions.archiveThread(threadId)
+      await storeActions.deleteThread(threadId)
     } catch (e) {
       notifyError(e)
     } finally {
@@ -4192,11 +4219,11 @@ function ComposerMenuPanel() {
                         }),
                         jsx('button', {
                           type: 'button',
-                          onClick: () => archiveThread(item.threadId),
+                          onClick: () => deleteThread(item.threadId, alias),
                           disabled: Boolean(archivingId),
                           className: 't3l-btn-soft t3l-row-action',
-                          title: t('panel.archive_title'),
-                          children: archivingId === item.threadId ? t('panel.archiving') : t('panel.archive'),
+                          title: t('panel.delete_title'),
+                          children: archivingId === item.threadId ? t('panel.deleting') : t('panel.delete'),
                         }),
                         jsx('button', {
                           type: 'button',
@@ -4610,6 +4637,22 @@ function T3LocalPage() {
     [snap.threads]
   )
 
+  const [deletingId, setDeletingId] = useState(null)
+
+  const deleteConsoleThread = async (threadId, alias) => {
+    if (!threadId || deletingId) return
+    if (typeof window !== 'undefined' && !window.confirm(t('panel.delete_confirm', alias || threadId))) return
+    setDeletingId(threadId)
+    try {
+      await storeActions.deleteThread(threadId)
+      setHistory(prev => prev.filter(id => id !== threadId))
+    } catch (e) {
+      notify('error', localizedError(e, t))
+    } finally {
+      setDeletingId(null)
+    }
+  }
+
   const cleanup = async () => {
     if (cleaning) return
     setCleaning(true)
@@ -4700,11 +4743,19 @@ function T3LocalPage() {
                           const bound = isThreadBound(item, sessionIds)
                           const alias = displayAlias(item)
                           const subCount = item.childCount || 0
-                          return jsxs('button', {
-                            type: 'button',
-                            onClick: () => {
-                              setCreating(false)
-                              setHistory([item.threadId])
+                          const selectRow = () => {
+                            setCreating(false)
+                            setHistory([item.threadId])
+                          }
+                          return jsxs('div', {
+                            role: 'button',
+                            tabIndex: 0,
+                            onClick: selectRow,
+                            onKeyDown: e => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault()
+                                selectRow()
+                              }
                             },
                             className: 't3l-page-row',
                             'data-active': String(active),
@@ -4716,6 +4767,20 @@ function T3LocalPage() {
                                   jsx(AgentAvatar, { provider: item, status: item.status, waitingForInput: item.waitingForInput, t }),
                                   jsx('span', { className: 't3l-alias-badge', children: `@t3:${shorten(alias, 14)}` }),
                                   jsx('span', { className: 't3l-page-row-title', children: item.title || item.threadId }),
+                                  jsx('button', {
+                                    type: 'button',
+                                    onClick: e => {
+                                      e.stopPropagation()
+                                      deleteConsoleThread(item.threadId, alias)
+                                    },
+                                    disabled: Boolean(deletingId),
+                                    title: t('panel.delete_title'),
+                                    className: 't3l-icon-btn t3l-page-row-del',
+                                    children: jsx(Codicon, {
+                                      name: deletingId === item.threadId ? 'loading' : 'trash',
+                                      className: cn('text-[12px]', deletingId === item.threadId && 't3l-spin'),
+                                    }),
+                                  }),
                                 ],
                               }),
                               jsxs('div', {

@@ -1,5 +1,5 @@
 ---
-name: t3agents
+name: guide
 description: "Use when dispatching, configuring, messaging, or reading local T3 Code CLI sub-agents (@t3-<abbr> / @t3:<alias>) via t3agents."
 version: 0.10.0
 author: Hermes Agent Community

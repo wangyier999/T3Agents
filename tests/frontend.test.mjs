@@ -24,7 +24,7 @@ const api = factory()
 const enKeys = Object.keys(api.EN_MESSAGES).sort()
 const zhKeys = Object.keys(api.ZH_MESSAGES).sort()
 assert.deepEqual(zhKeys, enKeys, 'EN and ZH message keys must match')
-assert.equal(enKeys.length, 245, 'expected 245 message keys')
+assert.equal(enKeys.length, 249, 'expected 249 message keys')
 assert.equal(api.translateForLocale('en', 'panel.tab_current'), 'Current session')
 assert.equal(api.translateForLocale('zh', 'panel.tab_current'), '当前会话')
 assert.equal(api.translateForLocale('zh-CN', 'panel.tab_current'), '当前会话')
@@ -260,6 +260,9 @@ assert.ok(src.includes('includeThreads: true'), 'console footer toolbar refreshe
 assert.ok(src.includes('toggleCollapse(ag.key)'), 'console agent groups are collapsible')
 assert.ok(src.includes('toggleCollapse(pr.key)'), 'project groups are collapsible')
 assert.ok(src.includes('toggleCollapse(sess.key)'), 'session groups are collapsible')
+assert.ok(src.includes("api('/thread/delete'"), 'deleteThread calls /thread/delete endpoint')
+assert.ok(src.includes("t('panel.delete')"), 'composer panel replaces Archive with Delete')
+assert.ok(src.includes('t3l-page-row-del'), 'console subagent card has delete button')
 
 // no raw DOM/banned constructs in desktop plugin
 for (const banned of ['dangerouslySetInnerHTML', 'react-dom', 'window.hermesDesktop', 'new Function(', 'eval(']) {

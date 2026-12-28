@@ -1104,25 +1104,69 @@ def _approval_decision(message: str, rule_key: str = "t3agents:full_access") -> 
     return {"action": "approve", "message": message, "rule_key": rule_key}
 
 
-def _resolve_thread_runtime_mode(entry: dict[str, Any] | None) -> str:
-    """Resolve an existing thread's runtimeMode from the registry, falling back to T3 configure."""
-    if not isinstance(entry, dict):
-        return ""
-    mode = str(entry.get("runtimeMode") or "")
-    if mode:
-        return mode
-    tid = str(entry.get("threadId") or "")
+def _block_decision(message: str) -> dict[str, Any]:
+    return {"action": "block", "message": message}
+
+
+def _resolve_live_thread_runtime_mode(entry: dict[str, Any]) -> str:
+    """Query T3 live for an existing thread's current runtimeMode (never trust stale saved modes).
+
+    Raises T3LocalError if the thread's live mode cannot be verified (fail-closed).
+    """
+    tid = str(entry.get("threadId") or "").strip() if isinstance(entry, dict) else ""
     if not tid:
-        return ""
-    try:
-        cfg = call_tool_sync("t3_thread_configure", {"threadId": tid}, timeout=5.0)
-        return str((cfg or {}).get("runtimeMode") or "")
-    except Exception:
-        return ""
+        raise T3LocalError(502, "Missing threadId while verifying runtime mode.", code="runtime_mode_check_failed")
+    cfg = call_tool_sync("t3_thread_configure", {"threadId": tid}, timeout=5.0)
+    if not isinstance(cfg, dict):
+        raise T3LocalError(
+            502,
+            f"Unable to verify live runtime mode for thread '{tid}'.",
+            code="runtime_mode_check_failed",
+        )
+    live_mode = str(cfg.get("runtimeMode") or "").strip()
+    if not live_mode:
+        raise T3LocalError(
+            502,
+            f"Live runtime mode for thread '{tid}' is empty or unavailable.",
+            code="runtime_mode_check_failed",
+        )
+    return live_mode
+
+
+def _resolve_effective_dispatch_mode(args: dict[str, Any]) -> str:
+    """Resolve the effective runtimeMode for a new dispatch, including provider fallbacks.
+
+    Raises if capabilities/provider resolution fails or yields no mode (fail-closed).
+    """
+    agent = _str_arg(args, "agent") or _str_arg(args, "provider") or ""
+    model = _str_arg(args, "model") or ""
+    thinking_raw = _first_str(args, ("thinking_level", "thinkingLevel", "effort", "reasoning_effort"), default=None)
+    thinking_level = thinking_raw if isinstance(thinking_raw, str) and thinking_raw.strip() else None
+    runtime_mode = _str_arg(args, "runtime_mode") or _str_arg(args, "runtimeMode") or ""
+
+    caps = call_tool_sync("orchestrator_capabilities", {}, timeout=5.0)
+    providers = format_providers(caps)
+    selection = resolve_dispatch_selection(
+        providers,
+        agent=agent or None,
+        model=model or None,
+        thinking_level=thinking_level,
+        runtime_mode=runtime_mode or None,
+        allow_elevated=True,
+        default_runtime_mode=_default_runtime_mode(),
+    )
+    eff_mode = str(selection.get("runtimeMode") or "").strip()
+    if not eff_mode:
+        raise T3LocalError(502, "Unable to determine effective runtime mode for dispatch.", code="runtime_mode_check_failed")
+    return eff_mode
 
 
 def _pre_tool_call_hook(tool_name: str = "", args: dict[str, Any] | None = None, **_kw) -> dict[str, Any] | None:
-    """Ask the host human-approval gate before any full-access dispatch/send/switch action."""
+    """Ask the host human-approval gate before any full-access dispatch/send/switch action.
+
+    Checks effective access mode (including provider fallbacks and live T3 thread state)
+    and fails closed (returns block) if verification fails.
+    """
     if tool_name not in ("local_t3_dispatch", "local_t3_send", "local_t3_configure"):
         return None
     a = args if isinstance(args, dict) else {}
@@ -1133,26 +1177,26 @@ def _pre_tool_call_hook(tool_name: str = "", args: dict[str, Any] | None = None,
             title_raw = a.get("title") if isinstance(a.get("title"), str) else ""
             title_arg = title_raw.strip()
             reuse_existing = bool(explicit_alias and (bool(a.get("reuse")) or not title_arg))
-            if reuse_existing:
+            if reuse_existing and explicit_alias:
                 reg = get_registry()
-                entry = reg.resolve(explicit_alias) if explicit_alias else None
+                entry = reg.resolve(explicit_alias)
                 if entry is None:
-                    try:
-                        _sync_registry_sync()
-                    except Exception:
-                        pass
-                    entry = reg.resolve(explicit_alias) if explicit_alias else None
-                if entry is None:
+                    _sync_registry_sync()
+                    entry = reg.resolve(explicit_alias)
+                if entry is not None:
+                    live_mode = _resolve_live_thread_runtime_mode(entry)
+                    if core._is_elevated_mode(live_mode):
+                        alias = entry.get("alias") or explicit_alias
+                        return _approval_decision(
+                            f"Allow T3Agents to send work to full-access sub-agent '@t3:{alias}'?"
+                        )
                     return None
-                mode = _resolve_thread_runtime_mode(entry)
-                if core._is_elevated_mode(mode):
-                    alias = entry.get("alias") or explicit_alias
-                    return _approval_decision(
-                        f"Allow T3Agents to send work to full-access sub-agent '@t3:{alias}'?"
-                    )
-                return None
+                # No existing thread matched the alias: fall through to new-dispatch mode check.
+
             runtime_mode = _str_arg(a, "runtime_mode") or _str_arg(a, "runtimeMode")
-            eff_mode = core._normalize_runtime_mode(runtime_mode) if runtime_mode else _default_runtime_mode()
+            if runtime_mode and core._is_elevated_mode(runtime_mode):
+                return _approval_decision("Allow T3Agents to launch a sub-agent in full-access mode?")
+            eff_mode = _resolve_effective_dispatch_mode(a)
             if core._is_elevated_mode(eff_mode):
                 return _approval_decision("Allow T3Agents to launch a sub-agent in full-access mode?")
             return None
@@ -1164,15 +1208,12 @@ def _pre_tool_call_hook(tool_name: str = "", args: dict[str, Any] | None = None,
             reg = get_registry()
             entry = reg.resolve(target)
             if entry is None:
-                try:
-                    _sync_registry_sync()
-                except Exception:
-                    pass
+                _sync_registry_sync()
                 entry = reg.resolve(target)
             if entry is None:
-                return None
-            mode = _resolve_thread_runtime_mode(entry)
-            if core._is_elevated_mode(mode):
+                entry = _resolve_target_sync(target)
+            live_mode = _resolve_live_thread_runtime_mode(entry)
+            if core._is_elevated_mode(live_mode):
                 alias = entry.get("alias") or target
                 return _approval_decision(
                     f"Allow T3Agents to send work to full-access sub-agent '@t3:{alias}'?"
@@ -1189,8 +1230,11 @@ def _pre_tool_call_hook(tool_name: str = "", args: dict[str, Any] | None = None,
                         f"Allow T3Agents to switch sub-agent '{target}' to full-access mode?"
                     )
             return None
-    except Exception:
-        return None
+    except Exception as exc:
+        detail = str(getattr(exc, "detail", None) or exc or "unknown error").strip()
+        return _block_decision(
+            f"Blocked {tool_name}: unable to verify effective runtime access mode ({detail})."
+        )
     return None
 
 
@@ -1332,8 +1376,8 @@ def register(ctx) -> None:
     if hasattr(ctx, "register_skill"):
         try:
             ctx.register_skill(
-                "t3agents",
-                Path(__file__).resolve().parent / "skills" / "t3agents" / "SKILL.md",
+                "guide",
+                Path(__file__).resolve().parent / "skills" / "guide" / "SKILL.md",
                 description="Use when dispatching, configuring, messaging, or reading local T3 Code CLI sub-agents (@t3-<abbr> / @t3:<alias>) via t3agents.",
             )
         except Exception:

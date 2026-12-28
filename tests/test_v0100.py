@@ -599,7 +599,7 @@ class VersionAndMetadataTests(unittest.TestCase):
     def test_version_and_disclosure_consistency(self):
         self.assertEqual(t3agents.version, "0.10.0")
         root = Path(__file__).resolve().parent.parent
-        for rel in ("README.md", "plugin.yaml", "dashboard/manifest.json", "skills/t3agents/SKILL.md"):
+        for rel in ("README.md", "plugin.yaml", "dashboard/manifest.json", "skills/guide/SKILL.md"):
             text = (root / rel).read_text(encoding="utf-8")
             self.assertIn("0.10.0", text, rel)
             self.assertNotIn("0.9.3", text, rel)
@@ -612,14 +612,14 @@ class VersionAndMetadataTests(unittest.TestCase):
         self.assertIn("loopback", readme.lower())
         self.assertNotIn("legacy_mcp", readme)
         self.assertIn("default_runtime_mode", readme)
-        skill = (root / "skills/t3agents/SKILL.md").read_text(encoding="utf-8")
+        skill = (root / "skills/guide/SKILL.md").read_text(encoding="utf-8")
         self.assertIn("default_runtime_mode", skill)
 
     def test_privacy_and_banned_strings(self):
         root = Path(__file__).resolve().parent.parent
         shipped = (
             "core.py", "__init__.py", "dashboard/plugin_api.py", "desktop/plugin.js",
-            "plugin.yaml", "README.md", "dashboard/manifest.json", "skills/t3agents/SKILL.md",
+            "plugin.yaml", "README.md", "dashboard/manifest.json", "skills/guide/SKILL.md",
         )
         banned = re.compile(
             r"mcp-tokens|T3-code-cli\.json|legacy_mcp|dangerouslySetInnerHTML|react-dom|window\.hermesDesktop"
@@ -704,48 +704,130 @@ class PreToolCallApprovalHookTests(unittest.TestCase):
             core.reset_profile_home(tok)
         self.tmp.cleanup()
 
+    def _fake_caps(self, runtime_modes=("approval-required", "auto-accept-edits", "full-access")):
+        return {
+            "providers": [
+                {
+                    "providerInstanceId": "pi",
+                    "driverKind": "pi",
+                    "displayName": "Pi",
+                    "ready": True,
+                    "models": [{"id": "m1", "label": "M1"}],
+                    "runtimeModes": list(runtime_modes),
+                }
+            ]
+        }
+
     def test_dispatch_non_elevated_returns_none_and_full_access_asks_approval(self):
         hook = t3agents._pre_tool_call_hook
-        self.assertIsNone(hook(tool_name="local_t3_read", args={"target": "x"}))
-        self.assertIsNone(hook(tool_name="local_t3_dispatch", args={"message": "hello"}))
-        self.assertIsNone(hook(tool_name="local_t3_dispatch", args={"message": "hello", "runtime_mode": "approval-required"}))
-        self.assertIsNone(hook(tool_name="local_t3_dispatch", args={"message": "hello", "runtime_mode": "auto-accept-edits"}))
-        res = hook(tool_name="local_t3_dispatch", args={"message": "hello", "runtime_mode": "full-access"})
-        self.assertEqual(res, {
-            "action": "approve",
-            "message": "Allow T3Agents to launch a sub-agent in full-access mode?",
-            "rule_key": "t3agents:full_access",
-        })
-        core.update_profile_settings(defaultRuntimeMode="full-access")
-        res_default = hook(tool_name="local_t3_dispatch", args={"message": "hello"})
-        self.assertEqual(res_default["action"], "approve")
-        self.assertEqual(res_default["rule_key"], "t3agents:full_access")
-        core.update_profile_settings(defaultRuntimeMode="approval-required")
-        self.assertIsNone(hook(tool_name="local_t3_dispatch", args={"message": "hello"}))
+        with mock.patch.object(t3agents, "call_tool_sync", return_value=self._fake_caps()):
+            self.assertIsNone(hook(tool_name="local_t3_read", args={"target": "x"}))
+            self.assertIsNone(hook(tool_name="local_t3_dispatch", args={"message": "hello"}))
+            self.assertIsNone(hook(tool_name="local_t3_dispatch", args={"message": "hello", "runtime_mode": "approval-required"}))
+            self.assertIsNone(hook(tool_name="local_t3_dispatch", args={"message": "hello", "runtime_mode": "auto-accept-edits"}))
+            res = hook(tool_name="local_t3_dispatch", args={"message": "hello", "runtime_mode": "full-access"})
+            self.assertEqual(res, {
+                "action": "approve",
+                "message": "Allow T3Agents to launch a sub-agent in full-access mode?",
+                "rule_key": "t3agents:full_access",
+            })
+            core.update_profile_settings(defaultRuntimeMode="full-access")
+            res_default = hook(tool_name="local_t3_dispatch", args={"message": "hello"})
+            self.assertEqual(res_default["action"], "approve")
+            self.assertEqual(res_default["rule_key"], "t3agents:full_access")
+            core.update_profile_settings(defaultRuntimeMode="approval-required")
+            self.assertIsNone(hook(tool_name="local_t3_dispatch", args={"message": "hello"}))
 
-    def test_dispatch_reusing_full_access_thread_asks_approval(self):
+    def test_dispatch_new_alias_without_title_still_checks_effective_mode(self):
+        hook = t3agents._pre_tool_call_hook
+        core.update_profile_settings(defaultRuntimeMode="full-access")
+        with mock.patch.object(t3agents, "_sync_registry_sync", return_value=([], [])), \
+             mock.patch.object(t3agents, "call_tool_sync", return_value=self._fake_caps()):
+            res = hook(tool_name="local_t3_dispatch", args={"message": "hello", "alias": "brand-new"})
+            self.assertEqual(res["action"], "approve")
+            self.assertEqual(res["rule_key"], "t3agents:full_access")
+            core.update_profile_settings(defaultRuntimeMode="approval-required")
+            res_explicit = hook(
+                tool_name="local_t3_dispatch",
+                args={"message": "hello", "alias": "brand-new", "runtime_mode": "full-access"},
+            )
+            self.assertEqual(res_explicit["action"], "approve")
+            self.assertIsNone(hook(tool_name="local_t3_dispatch", args={"message": "hello", "alias": "brand-new"}))
+
+    def test_dispatch_fallback_to_full_access_asks_approval(self):
+        hook = t3agents._pre_tool_call_hook
+        core.update_profile_settings(defaultRuntimeMode="approval-required")
+        only_full = self._fake_caps(runtime_modes=("full-access",))
+        with mock.patch.object(t3agents, "call_tool_sync", return_value=only_full):
+            res_default = hook(tool_name="local_t3_dispatch", args={"message": "hello"})
+            self.assertEqual(res_default["action"], "approve")
+            self.assertEqual(res_default["rule_key"], "t3agents:full_access")
+            res_fallback = hook(
+                tool_name="local_t3_dispatch",
+                args={"message": "hello", "runtime_mode": "auto-accept-edits"},
+            )
+            self.assertEqual(res_fallback["action"], "approve")
+            self.assertEqual(res_fallback["rule_key"], "t3agents:full_access")
+
+        providers = core.format_providers(only_full)
+        sel = core.resolve_dispatch_selection(providers, runtime_mode="auto-accept-edits", allow_elevated=True)
+        self.assertEqual(sel["runtimeMode"], "full-access")
+        self.assertTrue(sel["elevated"])
+
+    def test_dispatch_and_send_ignore_stale_saved_mode_and_check_live_t3(self):
         reg = core.get_registry()
-        reg.upsert_thread("th-heavy", alias="heavy", title="Heavy", runtime_mode="full-access")
+        # Registry has stale 'approval-required', but live T3 thread is actually 'full-access'
+        reg.upsert_thread("th-stale", alias="stale", title="Stale", runtime_mode="approval-required")
         reg.upsert_thread("th-safe", alias="safe", title="Safe", runtime_mode="approval-required")
         hook = t3agents._pre_tool_call_hook
-        res = hook(tool_name="local_t3_dispatch", args={"message": "x", "alias": "@t3:heavy", "reuse": True})
-        self.assertEqual(res["action"], "approve")
-        self.assertIn("@t3:heavy", res["message"])
-        self.assertEqual(res["rule_key"], "t3agents:full_access")
-        self.assertIsNone(hook(tool_name="local_t3_dispatch", args={"message": "x", "alias": "@t3:safe", "reuse": True}))
 
-    def test_send_to_full_access_thread_asks_approval(self):
+        def fake_call(tool, args=None, timeout=5.0):
+            if tool == "t3_thread_configure":
+                tid = (args or {}).get("threadId")
+                if tid == "th-stale":
+                    return {"runtimeMode": "full-access"}
+                if tid == "th-safe":
+                    return {"runtimeMode": "approval-required"}
+            return self._fake_caps()
+
+        with mock.patch.object(t3agents, "call_tool_sync", side_effect=fake_call):
+            res_reuse = hook(tool_name="local_t3_dispatch", args={"message": "x", "alias": "@t3:stale", "reuse": True})
+            self.assertEqual(res_reuse["action"], "approve")
+            self.assertIn("@t3:stale", res_reuse["message"])
+            self.assertEqual(res_reuse["rule_key"], "t3agents:full_access")
+
+            res_send = hook(tool_name="local_t3_send", args={"target": "@t3:stale", "message": "go"})
+            self.assertEqual(res_send["action"], "approve")
+            self.assertIn("@t3:stale", res_send["message"])
+
+            self.assertIsNone(hook(tool_name="local_t3_dispatch", args={"message": "x", "alias": "@t3:safe", "reuse": True}))
+            self.assertIsNone(hook(tool_name="local_t3_send", args={"target": "safe", "message": "go"}))
+
+    def test_pre_tool_call_fails_closed_when_check_fails(self):
         reg = core.get_registry()
-        reg.upsert_thread("th-heavy2", alias="heavy2", title="Heavy2", runtime_mode="full-access")
-        reg.upsert_thread("th-safe2", alias="safe2", title="Safe2", runtime_mode="approval-required")
+        reg.upsert_thread("th-err", alias="errt", title="Err", runtime_mode="approval-required")
         hook = t3agents._pre_tool_call_hook
-        with mock.patch.object(t3agents, "_sync_registry_sync", return_value=([], [])):
-            res = hook(tool_name="local_t3_send", args={"target": "@t3:heavy2", "message": "go"})
-            self.assertEqual(res["action"], "approve")
-            self.assertIn("@t3:heavy2", res["message"])
-            self.assertEqual(res["rule_key"], "t3agents:full_access")
-            self.assertIsNone(hook(tool_name="local_t3_send", args={"target": "safe2", "message": "go"}))
-            self.assertIsNone(hook(tool_name="local_t3_send", args={"target": "missing", "message": "go"}))
+
+        with mock.patch.object(t3agents, "call_tool_sync", side_effect=RuntimeError("t3 offline")):
+            res_dispatch = hook(tool_name="local_t3_dispatch", args={"message": "hello"})
+            self.assertEqual(res_dispatch["action"], "block")
+            self.assertIn("unable to verify", res_dispatch["message"].lower())
+
+            res_send = hook(tool_name="local_t3_send", args={"target": "errt", "message": "go"})
+            self.assertEqual(res_send["action"], "block")
+
+        with mock.patch.object(t3agents, "call_tool_sync", return_value={"runtimeMode": ""}):
+            res_empty = hook(tool_name="local_t3_send", args={"target": "errt", "message": "go"})
+            self.assertEqual(res_empty["action"], "block")
+
+        with mock.patch.object(t3agents, "_sync_registry_sync", side_effect=RuntimeError("sync failed")):
+            res_sync = hook(tool_name="local_t3_dispatch", args={"message": "x", "alias": "unknown-alias"})
+            self.assertEqual(res_sync["action"], "block")
+
+        with mock.patch.object(t3agents, "_sync_registry_sync", return_value=([], [])), \
+             mock.patch.object(t3agents, "_resolve_target_sync", side_effect=core.T3LocalError(404, "not found")):
+            res_missing = hook(tool_name="local_t3_send", args={"target": "missing", "message": "go"})
+            self.assertEqual(res_missing["action"], "block")
 
     def test_configure_switching_to_full_access_asks_approval(self):
         hook = t3agents._pre_tool_call_hook
@@ -1172,6 +1254,31 @@ class WebSocketRpcTokenTests(unittest.TestCase):
         self.assertIn("approval-required", translated.detail)
         self.assertEqual(translated.extra.get("code"), "runtime_mode_escalation_denied")
         self.assertIsNone(core.runtime_escalation_error(core.T3LocalError(502, "other error"), "full-access"))
+
+    def test_delete_thread_async_and_registry_remove(self):
+        captured = {}
+
+        async def fake_ws_rpc(tag, payload=None, *, timeout=10.0):
+            captured["tag"] = tag
+            captured["payload"] = payload
+            return {"sequence": 99}
+
+        with mock.patch.object(core, "call_ws_rpc_async", side_effect=fake_ws_rpc):
+            res = asyncio.run(core.delete_thread_async("mcp:del-test-1"))
+        self.assertTrue(res["deleted"])
+        self.assertEqual(res["threadId"], "mcp:del-test-1")
+        self.assertEqual(captured["tag"], "orchestration.dispatchCommand")
+        self.assertEqual(captured["payload"]["type"], "thread.delete")
+        self.assertEqual(captured["payload"]["threadId"], "mcp:del-test-1")
+        self.assertTrue(captured["payload"].get("commandId"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = core.RegistryStore(Path(tmp) / "registry.json")
+            reg.upsert_thread("mcp:del-test-1", alias="del-test")
+            self.assertIsNotNone(reg.resolve("mcp:del-test-1"))
+            self.assertTrue(reg.remove_thread("mcp:del-test-1"))
+            self.assertIsNone(reg.resolve("mcp:del-test-1"))
+            self.assertFalse(reg.remove_thread("mcp:del-test-1"))
 
 
 if __name__ == "__main__":

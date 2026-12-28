@@ -1253,6 +1253,29 @@ async def post_thread_archive(request: Request):
         _raise_http(exc)
 
 
+@router.post("/thread/delete")
+async def post_thread_delete(request: Request):
+    try:
+        _require_profile_enabled()
+        body = await _json(request)
+        target = (body.get("threadId") or body.get("target") or "").strip()
+        if not target:
+            raise HTTPException(400, "threadId is required.")
+        reg = core.get_registry()
+        entry = reg.resolve(target)
+        tid = entry["threadId"] if entry else target
+        res = await core.delete_thread_async(tid)
+        reg.remove_thread(tid)
+        return {
+            "ok": True,
+            "threadId": tid,
+            "deleted": True,
+            "result": res.get("result"),
+        }
+    except Exception as exc:
+        _raise_http(exc)
+
+
 @router.post("/thread/sync-summary")
 async def post_thread_sync_summary(request: Request):
     try:

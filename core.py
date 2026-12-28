@@ -1294,6 +1294,52 @@ async def set_thread_runtime_mode_async(
     return {"threadId": tid, "runtimeMode": norm_mode, "result": res}
 
 
+async def delete_thread_async(
+    thread_id: str,
+    *,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Permanently delete a thread in local T3 via orchestration.dispatchCommand (thread.delete)."""
+    tid = str(thread_id or "").strip()
+    if not tid:
+        raise T3LocalError(400, "threadId is required.", code="thread_id_required")
+    res = await call_ws_rpc_async(
+        "orchestration.dispatchCommand",
+        {
+            "type": "thread.delete",
+            "commandId": str(uuid.uuid4()),
+            "threadId": tid,
+        },
+        timeout=timeout,
+    )
+    return {"threadId": tid, "deleted": True, "result": res}
+
+
+def delete_thread(thread_id: str, *, timeout: float = 10.0) -> dict[str, Any]:
+    """Synchronous wrapper for delete_thread_async."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(delete_thread_async(thread_id, timeout=timeout))
+    result_box: dict[str, Any] = {}
+    error_box: list[BaseException] = []
+
+    def _runner() -> None:
+        try:
+            result_box["value"] = asyncio.run(delete_thread_async(thread_id, timeout=timeout))
+        except BaseException as exc:
+            error_box.append(exc)
+
+    t = threading.Thread(target=_runner, daemon=True)
+    t.start()
+    t.join(timeout=max(timeout + 5.0, 15.0))
+    if error_box:
+        raise error_box[0]
+    if "value" not in result_box:
+        raise T3LocalError(504, "Timed out deleting local T3 thread.", code="t3_ws_timeout")
+    return result_box["value"]
+
+
 def set_thread_runtime_mode(
     thread_id: str,
     runtime_mode: str,
@@ -3233,6 +3279,7 @@ def resolve_dispatch_selection(
             runtime_mode_explicit = True
             elevated = is_elev or _is_elevated_mode(hit)
         else:
+            elevated = _is_elevated_mode(chosen_mode)
             notices.append({
                 "code": "runtime_mode_fallback",
                 "field": "runtimeMode",
@@ -4406,6 +4453,18 @@ class RegistryStore:
                     changed = True
             if changed:
                 self._save_unlocked(data)
+
+    def remove_thread(self, thread_id: str) -> bool:
+        tid = str(thread_id or "").strip()
+        if not tid:
+            return False
+        with self._lock:
+            data = self._load_unlocked()
+            if tid in data["threads"]:
+                del data["threads"][tid]
+                self._save_unlocked(data)
+                return True
+            return False
 
     def compute_ttl(self, entry: dict[str, Any], ttl_days: int | None = None, now: float | None = None) -> dict[str, Any]:
         now_ts = now if now is not None else time.time()

@@ -30,7 +30,7 @@ T3Agents bridges **Hermes Agent** to third-party coding agents on your machine t
 - **Backend API (`dashboard/plugin_api.py`)**: `/state`, `/profile`, `/providers`, `/providers/refresh`, `/providers/scan`, `/providers/apply-sync`, `/service/ensure`, `/browser/*`, `/projects`, `/threads`, `/thread/*`, `/settings`.
 - **Tools (`__init__.py`, `core.py`)**: `local_t3_dispatch`, `local_t3_configure`, `local_t3_send`, `local_t3_read`, `local_t3_list`, `local_t3_cleanup`, `local_t3_providers` (7 tools in `t3_local`).
 - **Slash commands**: `/t3` and `/t3-<abbr>`.
-- **Skill (`skills/t3agents/SKILL.md`)**: visible orchestration, verification, pagination, and read-only distillation rules.
+- **Skill (`t3agents:guide` / `skills/guide/SKILL.md`)**: visible orchestration, verification, pagination, and read-only distillation rules.
 
 ## Quick start
 
