@@ -16,7 +16,8 @@ const factory = new Function(`${pure}; return {
   normalizePath, isSameProjectPath, isSubagentChildThread, isThreadBound, classifyThreadView,
   mergeActivityEntries, diffModelSignature, reconcileSelection, buildDistillPrompt,
   buildApplyProposalPrompt, buildOrchestrationRewrite, pickDefaultModelId, timeAgo, statusLabel,
-  groupThreadsByProjectOrSession, buildThreeLevelGroups, pendingApprovalCountOf
+  groupThreadsByProjectOrSession, buildThreeLevelGroups, groupCurrentSessionThreads, pendingApprovalCountOf,
+  buildScopeKey, deriveStateStatus, shouldShowOnboarding, nextPollDelayMs, isTransientApiError
 }`)
 const api = factory()
 
@@ -24,7 +25,7 @@ const api = factory()
 const enKeys = Object.keys(api.EN_MESSAGES).sort()
 const zhKeys = Object.keys(api.ZH_MESSAGES).sort()
 assert.deepEqual(zhKeys, enKeys, 'EN and ZH message keys must match')
-assert.equal(enKeys.length, 249, 'expected 249 message keys')
+assert.equal(enKeys.length, 265, 'expected 265 message keys')
 assert.equal(api.translateForLocale('en', 'panel.tab_current'), 'Current session')
 assert.equal(api.translateForLocale('zh', 'panel.tab_current'), '当前会话')
 assert.equal(api.translateForLocale('zh-CN', 'panel.tab_current'), '当前会话')
@@ -263,6 +264,82 @@ assert.ok(src.includes('toggleCollapse(sess.key)'), 'session groups are collapsi
 assert.ok(src.includes("api('/thread/delete'"), 'deleteThread calls /thread/delete endpoint')
 assert.ok(src.includes("t('panel.delete')"), 'composer panel replaces Archive with Delete')
 assert.ok(src.includes('t3l-page-row-del'), 'console subagent card has delete button')
+
+// #24: scope isolation, state derivation, onboarding gate, poll backoff, transient error detection
+assert.equal(api.buildScopeKey('', ''), 'local::default')
+assert.equal(api.buildScopeKey('remote-1', 'work'), 'remote-1::work')
+assert.equal(api.deriveStateStatus({ healthy: true }, 'loading', false, false), 'ready')
+assert.equal(api.deriveStateStatus({ stateStatus: 'ok', healthy: true }, 'loading', false, false), 'ready')
+assert.equal(api.deriveStateStatus({ stateStatus: 'stale', healthy: true }, 'ready', false, false), 'stale')
+assert.equal(api.deriveStateStatus({ probeTimeout: true }, 'ready', false, false), 'stale')
+assert.equal(api.deriveStateStatus({ stateStatus: 'unhealthy' }, 'ready', false, false), 'unhealthy')
+assert.equal(api.deriveStateStatus({ healthy: false }, 'ready', false, false), 'unhealthy')
+assert.equal(api.deriveStateStatus(null, 'ready', true, true), 'stale')
+assert.equal(api.deriveStateStatus(null, 'loading', true, true), 'stale')
+assert.equal(api.deriveStateStatus(null, 'ready', true, false), 'unhealthy')
+assert.equal(api.shouldShowOnboarding('loading', null), false)
+assert.equal(api.shouldShowOnboarding('stale', { readyProviders: 0 }), false)
+assert.equal(api.shouldShowOnboarding('unhealthy', { readyProviders: 2 }), true)
+assert.equal(api.shouldShowOnboarding('ready', { readyProviders: 0 }), true)
+assert.equal(api.shouldShowOnboarding('ready', { readyProviders: 1 }), false)
+assert.equal(api.shouldShowOnboarding('ready', null), false)
+assert.equal(api.nextPollDelayMs(0), 8000)
+assert.equal(api.nextPollDelayMs(1), 16000)
+assert.equal(api.nextPollDelayMs(2), 30000)
+assert.equal(api.nextPollDelayMs(3), 60000)
+assert.equal(api.nextPollDelayMs(9), 60000)
+assert.equal(api.isTransientApiError({ status: 503 }), true)
+assert.equal(api.isTransientApiError({ status: 408 }), true)
+assert.equal(api.isTransientApiError({ code: 'gateway_not_ready' }), true)
+assert.equal(api.isTransientApiError(new Error('Timed out')), true)
+assert.equal(api.isTransientApiError(new Error('connect ECONNREFUSED')), true)
+assert.equal(api.isTransientApiError({ message: 'superseded' }), true)
+assert.equal(api.isTransientApiError({ status: 400, message: 'bad request' }), false)
+assert.equal(api.isTransientApiError(null), false)
+assert.ok(src.includes('snapshotsByScope'), 'per-scope snapshot cache present')
+assert.ok(src.includes('scopeEpoch'), 'monotonic scope epoch present')
+assert.ok(src.includes('buildScopeKey('), 'scope key wired')
+assert.ok(src.includes('shouldShowOnboarding(snap.stateStatus, snap.stateInfo)'), 'onboarding gated by stateStatus')
+assert.ok(src.includes('nextPollDelayMs('), 'poll backoff wired')
+assert.match(src, /setTimeout\(\(\) => \{\s*\r?\n\s*pollTimer = null/, 'recursive timeout poll scheduler present')
+assert.equal(/setInterval\(\(\) => \{\s*\r?\n\s*refreshThreads\(\{ force: false \}\)/.test(src), false, 'bare poll interval removed')
+assert.ok(src.includes('visibilitychange'), 'hidden-tab polling pause wired')
+assert.ok(src.includes('snapshotsByScope'), 'scope snapshot cache wired')
+
+// #21/#22: notices polling, inline approval/batch directive cards, shared approval helper
+assert.ok(src.includes("api(`/notices${qs}`"), 'notices polling uses since cursor')
+assert.ok(src.includes("'/notices/ack'"), 'notice ack endpoint wired')
+assert.ok(src.includes('function respondThreadApproval('), 'shared approval responder helper present')
+assert.ok(src.includes("mode === 'approval'"), 'DirectiveCard supports approval mode')
+assert.ok(src.includes("mode === 'batch'"), 'DirectiveCard supports batch mode')
+assert.ok(src.includes("'directive.allow_once'") && src.includes("'directive.allow_session'") && src.includes("'directive.deny'"), 'inline approval buttons wired')
+assert.ok(src.includes("respond('accept')") && src.includes("respond('acceptForSession')") && src.includes("respond('decline')"), 'inline approval decisions wired')
+assert.equal(src.includes("respondApproval(ap, 'approve')"), false, 'approval decisions use accept/decline contract')
+assert.equal(api.translateForLocale('en', 'directive.allow_once'), 'Allow once')
+assert.equal(api.translateForLocale('zh', 'directive.allow_session'), '本会话内允许')
+assert.equal(api.translateForLocale('en', 'directive.batch_finished', 'pi', 1, 3), '@t3:pi finished (1/3)')
+assert.equal(api.translateForLocale('zh', 'directive.batch_progress', 'pi', 1, 3), '@t3:pi 进行中 (1/3)')
+assert.equal(api.translateForLocale('en', 'notice.completed_body', 'pi', 'done'), '@t3:pi: done')
+
+// Current session secondary grouping: approval -> running -> completed
+const curSecs = api.groupCurrentSessionThreads([
+  { threadId: 't-done', status: 'completed' },
+  { threadId: 't-run', status: 'running' },
+  { threadId: 't-ap', status: 'running', waitingForApproval: true },
+  { threadId: 't-ap2', status: 'idle', pendingApprovalCount: 1 },
+  { threadId: 't-idle', status: 'idle' },
+])
+assert.deepEqual(curSecs.map(s => s.key), ['approval', 'running', 'completed'])
+assert.deepEqual(curSecs[0].items.map(i => i.threadId), ['t-ap', 't-ap2'])
+assert.deepEqual(curSecs[1].items.map(i => i.threadId), ['t-run'])
+assert.deepEqual(curSecs[2].items.map(i => i.threadId), ['t-done', 't-idle'])
+assert.equal(api.translateForLocale('zh', 'panel.sec_approval'), '需要审批')
+assert.equal(api.translateForLocale('zh', 'panel.sec_running'), '正在运行')
+assert.equal(api.translateForLocale('zh', 'panel.sec_completed'), '已完成')
+assert.ok(
+  src.includes('!isSubagentChildThread(x) && !x.archived && !x.expired && x.inCurrentAgent !== false'),
+  'ComposerActionButton only counts threads belonging to the current agent'
+)
 
 // no raw DOM/banned constructs in desktop plugin
 for (const banned of ['dangerouslySetInnerHTML', 'react-dom', 'window.hermesDesktop', 'new Function(', 'eval(']) {

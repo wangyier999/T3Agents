@@ -1,6 +1,6 @@
 ---
 name: guide
-description: "Use when dispatching, configuring, messaging, or reading local T3 Code CLI sub-agents (@t3-<abbr> / @t3:<alias>) via t3agents."
+description: "Use when dispatching, configuring, messaging, or reading local T3 Code CLI sub-agents (@t3-<abbr> / @t3:<alias>) via t3agents, including dispatch sub-agent requests, runtime_mode, and full-access."
 version: 0.10.0
 author: Hermes Agent Community
 license: MIT
@@ -16,7 +16,7 @@ metadata:
 
 ## When to use
 
-- The user asks to delegate a task to a local coding sub-agent / Pi / Claude Code / Codex / local T3.
+- The user asks to dispatch a sub-agent / delegate a task to a local coding sub-agent / Pi / Claude Code / Codex / local T3 (including requests mentioning `full-access`, `runtime_mode`, or “派发子 Agent”).
 - The message contains `@t3-<abbr>` (new dispatch, e.g. `@t3-pi`, `@t3-cc`, `@t3-agy`) or `@t3:<alias>` (reuse an existing sub-agent).
 - The user uses `/t3-<abbr> <task>`, `/t3 <abbr> <task>`, or `/t3 :<alias> <task>`.
 - The user wants to inspect or adjust an existing sub-agent's model/thinking level (`local_t3_configure`), list/clean expired threads, or review a sub-agent transcript.
@@ -26,7 +26,9 @@ metadata:
 All guidance below is public skill text (never hidden composer text).
 
 1. **Parse only scheduling metadata; never forward raw spoken instructions**: identify `agent` (engine token), `model`, `thinking_level`, `runtime_mode`, and `workspace`. If unsure about exact model IDs or thinking options, call `local_t3_providers(agent=...)`.
-   - The default runtime mode for new sub-agents is the active agent profile's `default_runtime_mode` plugin setting, which defaults to `approval-required` and can be changed per profile to `auto-accept-edits` or `full-access` in Hermes plugin settings. Any runtime mode supported by the chosen engine (`approval-required`, `auto-accept-edits`, `full-access`) can be selected directly per dispatch; choosing or switching to `full-access` is gated by Hermes's host `pre_tool_call` approval hook, so the user must explicitly approve elevated access.
+   - The default runtime mode for new sub-agents is the active agent profile's `default_runtime_mode` plugin setting, which defaults to `approval-required` and can be changed per profile to `auto-accept-edits` or `full-access` in Hermes plugin settings. Any runtime mode supported by the chosen engine (`approval-required`, `auto-accept-edits`, `full-access`) can be selected directly per dispatch.
+   - **When the user explicitly asks for `full-access`, call `local_t3_dispatch(runtime_mode="full-access")` directly (or omit `runtime_mode` when the profile default is already `full-access`). Do not ask for verbal confirmation in chat first and do not stall on permission reasoning: Hermes's host `pre_tool_call` hook automatically shows the human approval gate and the user approves there.** This applies equally to switching an existing thread with `local_t3_configure(..., runtime_mode="full-access")`.
+   - Optional: pass `batch="<id>"` when dispatching multiple sub-agents for one task. Dispatches sharing a batch post per-member progress cards and produce one combined completion notice after every member finishes.
 2. **Write a clean, self-contained `message` for the sub-agent** (it has no parent chat history):
    - Include background, paths, constraints, expected output language/format, and the exact goal.
    - Require verifiable evidence for file/command changes (paths, exit codes, IDs, links).
@@ -39,6 +41,7 @@ All guidance below is public skill text (never hidden composer text).
 5. **Call**: `local_t3_dispatch(message=..., title=..., alias=..., agent=..., model=..., thinking_level=..., runtime_mode=..., workspace=..., hermes_session_id=...)`. The backend computes the alias before launch to avoid sync races. If `fallbackNotices` is non-empty, tell the user which fallback occurred and the applied value.
 6. **After completion**: treat "done" as self-reported until verified for high-risk changes. Do **not** write to `memory` or `skill_manage` during dispatch. Distillation is a separate read-only review that requires explicit user confirmation before any write.
 7. Output the returned `cardDirective` on its own line: `::t3agents{id="<threadId>" alias="<alias>"}`.
+8. **Background completion notices**: if a dispatch does not finish within the wait timeout, the plugin arms a watcher. The watcher injects a visible `[T3Agents notice]` when a single sub-agent finishes (or sends batch progress/combined notices) and may post approval cards into the conversation. When you receive such a notice, call `local_t3_read(target="@t3:<alias>")` and summarize the result. `local_t3_list` / `local_t3_read` may also include `unseenCompletions` fallback notices when gateway injection is unavailable.
 
 ## Reuse / mention (`@t3:<alias>`)
 

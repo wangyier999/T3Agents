@@ -319,6 +319,103 @@ def _clean_task_title(message: str) -> str:
     return (text[:48].strip() or "Local Subagent")
 
 
+def _should_reuse_alias(
+    args: dict[str, Any],
+    explicit_alias: str | None,
+    title_arg: str | None,
+) -> bool:
+    """Unified implicit-reuse rule shared by the pre_tool_call hook and dispatch handler.
+
+    Reuse only when ``reuse=True``, or when no ``title`` was supplied and no explicit
+    ``runtime_mode`` conflicts with the existing thread's runtime mode. Otherwise a
+    dispatch creates a new thread instead of silently reusing an existing alias.
+    """
+    if not explicit_alias:
+        return False
+    if bool(args.get("reuse")):
+        return True
+    if title_arg:
+        return False
+    raw_mode = _str_arg(args, "runtime_mode") or _str_arg(args, "runtimeMode")
+    if not raw_mode:
+        return True
+    requested = core._normalize_runtime_mode(raw_mode)
+    try:
+        entry = get_registry().resolve(explicit_alias)
+    except Exception:
+        entry = None
+    if entry is None:
+        return True
+    existing = core._normalize_runtime_mode(entry.get("runtimeMode") or "")
+    if not existing:
+        return False
+    return requested == existing
+
+
+def _safe_wait_and_read(thread_id: str, wait: bool, timeout_ms: int) -> tuple[dict[str, Any], str | None]:
+    try:
+        return _wait_and_read_sync(thread_id, wait=wait, timeout_ms=timeout_ms), None
+    except Exception as exc:
+        warning = (
+            f"Wait/read did not finish after launch ({str(exc)[:240]}); the sub-agent is still running. "
+            "The watcher will notify you when it completes."
+        )
+        return {
+            "status": "running",
+            "latestAssistantText": "",
+            "entries": [],
+            "children": [],
+            "pendingRequests": [],
+            "runCount": 0,
+        }, warning
+
+
+def _ensure_watcher_started() -> None:
+    try:
+        from . import watch as watch_module
+
+        ctx = _PLUGIN_CTX if _PLUGIN_CTX is not None else core._active_plugin_ctx()
+        watch_module.ensure_watcher(ctx)
+    except Exception:
+        pass
+
+
+def _arm_watch_after_run(
+    thread_id: str,
+    entry: dict[str, Any],
+    *,
+    session_ids: list[str] | None = None,
+    session_key: str | None = None,
+    batch_id: str | None = None,
+    status: str = "",
+    run_count: int | None = None,
+) -> bool:
+    """Arm watching when the run is still active, or mark delivered when already terminal."""
+    reg = get_registry()
+    try:
+        effective_status = str(status or entry.get("status") or "running").strip() or "running"
+        effective_rc = int(run_count if run_count is not None else (entry.get("runCount") or 0))
+        if core.is_terminal_thread_status(effective_status):
+            reg.mark_delivered(thread_id, effective_rc, status=effective_status)
+            return False
+        first_session = (session_ids or [None])[0]
+        resolved_key = session_key or core.resolve_route_session_key(first_session) or ""
+        reg.arm_watch(
+            thread_id,
+            session_key=resolved_key,
+            session_id=str(first_session or ""),
+            batch_id=batch_id,
+            last_observed={
+                "status": effective_status,
+                "runCount": effective_rc,
+                "updatedAt": core._now_iso(),
+            },
+        )
+        return True
+    except Exception:
+        return False
+
+
 def _handle_dispatch(args: dict[str, Any], **_kw) -> str:
     try:
         _require_profile_enabled()
@@ -341,10 +438,12 @@ def _handle_dispatch(args: dict[str, Any], **_kw) -> str:
         runtime_mode = _str_arg(args, "runtime_mode") or _str_arg(args, "runtimeMode") or ""
         wait = bool(args.get("wait", True))
         timeout_ms = int(args.get("timeout_ms") or 45000)
+        batch_arg = _str_arg(args, "batch") or None
         reg = get_registry()
 
-        # Reuse an existing thread only for an explicit alias when creating without title or reuse=True.
-        if explicit_alias and (bool(args.get("reuse")) or not title_arg):
+        # Reuse an existing thread only when reuse=True, or when no title and no
+        # conflicting explicit runtime_mode were supplied (shared helper with the hook).
+        if _should_reuse_alias(args, explicit_alias, title_arg):
             existing = reg.resolve(explicit_alias)
             if existing is None:
                 try:
@@ -361,10 +460,20 @@ def _handle_dispatch(args: dict[str, Any], **_kw) -> str:
                         code="thread_archived",
                     )
                 tid = existing["threadId"]
-                call_tool_sync("t3_thread_send", {"threadId": tid, "message": message, "mode": "auto"})
+                core.send_thread_message_sync(tid, message, "auto")
                 reg.touch(tid, hermes_session_ids=session_ids)
-                parsed = _wait_and_read_sync(tid, wait=wait, timeout_ms=timeout_ms)
-                return _json_ok({
+                parsed, wait_warning = _safe_wait_and_read(tid, wait=wait, timeout_ms=timeout_ms)
+                armed = _arm_watch_after_run(
+                    tid,
+                    existing,
+                    session_ids=session_ids,
+                    batch_id=batch_arg,
+                    status=str(parsed.get("status") or "running"),
+                    run_count=parsed.get("runCount") or existing.get("runCount") or 0,
+                )
+                if armed:
+                    _ensure_watcher_started()
+                reused_payload: dict[str, Any] = {
                     "reused": True,
                     "alias": existing["alias"],
                     "aliasSource": existing.get("aliasSource", "manual"),
@@ -382,9 +491,12 @@ def _handle_dispatch(args: dict[str, Any], **_kw) -> str:
                     "pendingRequests": parsed.get("pendingRequests") or [],
                     "webUrl": thread_web_url(tid),
                     "cardDirective": _card_directive(tid, existing["alias"]),
-                })
+                }
+                if wait_warning:
+                    reused_payload["warning"] = wait_warning
+                return _json_ok(reused_payload)
 
-        caps = call_tool_sync("orchestrator_capabilities", {})
+        caps = core.get_cached_capabilities_sync(timeout=30.0)
         scan = _safe_discover(force=False)
         providers = format_providers(caps, detected_clis=scan.get("detected"))
         selection = resolve_dispatch_selection(
@@ -435,7 +547,7 @@ def _handle_dispatch(args: dict[str, Any], **_kw) -> str:
             launch_args["scratch"] = True
 
         try:
-            launched = call_tool_sync("t3_thread_launch", launch_args)
+            launched = core.launch_thread_compat_sync(launch_args)
         except T3LocalError as exc:
             translated = runtime_escalation_error(exc, chosen_mode or "")
             if translated is not None:
@@ -468,8 +580,18 @@ def _handle_dispatch(args: dict[str, Any], **_kw) -> str:
             thinking_supported=bool(selection.get("thinkingSupported")),
         )
 
-        parsed = _wait_and_read_sync(tid, wait=wait, timeout_ms=timeout_ms)
-        return _json_ok({
+        parsed, wait_warning = _safe_wait_and_read(tid, wait=wait, timeout_ms=timeout_ms)
+        armed = _arm_watch_after_run(
+            tid,
+            entry,
+            session_ids=session_ids,
+            batch_id=batch_arg,
+            status=str(parsed.get("status") or "running"),
+            run_count=parsed.get("runCount") or entry.get("runCount") or 0,
+        )
+        if armed:
+            _ensure_watcher_started()
+        payload: dict[str, Any] = {
             "reused": False,
             "alias": entry["alias"],
             "aliasSource": entry.get("aliasSource", alias_source),
@@ -497,7 +619,10 @@ def _handle_dispatch(args: dict[str, Any], **_kw) -> str:
             "pendingRequests": parsed.get("pendingRequests") or [],
             "webUrl": thread_web_url(tid),
             "cardDirective": _card_directive(tid, entry["alias"]),
-        })
+        }
+        if wait_warning:
+            payload["warning"] = wait_warning
+        return _json_ok(payload)
     except Exception as exc:
         return _json_err(exc)
 
@@ -597,11 +722,21 @@ def _handle_send(args: dict[str, Any], **_kw) -> str:
         wait = bool(args.get("wait", True))
         timeout_ms = int(args.get("timeout_ms") or 45000)
 
-        call_tool_sync("t3_thread_send", {"threadId": tid, "message": message, "mode": mode})
+        core.send_thread_message_sync(tid, message, mode)
         get_registry().touch(tid, hermes_session_id, hermes_session_ids=session_ids)
-        parsed = _wait_and_read_sync(tid, wait=wait, timeout_ms=timeout_ms)
+        parsed, wait_warning = _safe_wait_and_read(tid, wait=wait, timeout_ms=timeout_ms)
+        armed = _arm_watch_after_run(
+            tid,
+            entry,
+            session_ids=session_ids,
+            session_key=core.resolve_route_session_key(hermes_session_id) or None,
+            status=str(parsed.get("status") or "running"),
+            run_count=parsed.get("runCount") or entry.get("runCount") or 0,
+        )
+        if armed:
+            _ensure_watcher_started()
 
-        return _json_ok({
+        send_payload: dict[str, Any] = {
             "alias": entry["alias"],
             "threadId": tid,
             "status": parsed.get("status", "idle"),
@@ -611,7 +746,10 @@ def _handle_send(args: dict[str, Any], **_kw) -> str:
             "pendingRequests": parsed.get("pendingRequests") or [],
             "webUrl": thread_web_url(tid),
             "cardDirective": _card_directive(tid, entry["alias"]),
-        })
+        }
+        if wait_warning:
+            send_payload["warning"] = wait_warning
+        return _json_ok(send_payload)
     except Exception as exc:
         return _json_err(exc)
 
@@ -644,8 +782,20 @@ def _handle_read(args: dict[str, Any], **_kw) -> str:
                 pending = p_res.get("requests") or p_res.get("pendingRequests") or []
             except Exception:
                 pass
+        reg = get_registry()
+        read_status = str(parsed.get("status") or "idle")
+        if core.is_terminal_thread_status(read_status):
+            try:
+                reg.mark_delivered(tid, parsed.get("runCount") or entry.get("runCount") or 0, status=read_status)
+            except Exception:
+                pass
+        unseen = []
+        try:
+            unseen = reg.list_unseen_completions()
+        except Exception:
+            unseen = []
 
-        return _json_ok({
+        read_payload: dict[str, Any] = {
             "alias": entry["alias"],
             "threadId": tid,
             "title": entry.get("title", ""),
@@ -669,7 +819,10 @@ def _handle_read(args: dict[str, Any], **_kw) -> str:
             "warnings": result.get("warnings") or [],
             "webUrl": thread_web_url(tid),
             "cardDirective": _card_directive(tid, entry["alias"]),
-        })
+        }
+        if unseen:
+            read_payload["unseenCompletions"] = unseen
+        return _json_ok(read_payload)
     except Exception as exc:
         return _json_err(exc)
 
@@ -697,14 +850,21 @@ def _handle_list(args: dict[str, Any], **_kw) -> str:
             cwd=args.get("cwd") or None,
             project_id=args.get("project_id") or args.get("projectId") or None,
         )
-        return _json_ok({
+        list_payload: dict[str, Any] = {
             "threads": res["items"],
             "total": len(res["items"]),
             "counts": res["counts"],
             "expiredCount": res["expiredCount"],
             "boundCount": res["boundCount"],
             "ttlDays": res["ttlDays"],
-        })
+        }
+        try:
+            unseen = get_registry().list_unseen_completions()
+        except Exception:
+            unseen = []
+        if unseen:
+            list_payload["unseenCompletions"] = unseen
+        return _json_ok(list_payload)
     except Exception as exc:
         return _json_err(exc)
 
@@ -775,7 +935,7 @@ def _handle_providers(args: dict[str, Any], **_kw) -> str:
             caps_refresh = refreshed.get("refreshCapabilities")
         else:
             scan = _safe_discover(force=rescan)
-            caps = call_tool_sync("orchestrator_capabilities", {})
+            caps = core.get_cached_capabilities_sync(timeout=30.0)
             providers = format_providers(caps, detected_clis=scan.get("detected"))
             signature = provider_catalog_signature(providers)
             refreshed_at = None
@@ -925,8 +1085,16 @@ def _slash_handoff_to_main_agent(
 
 def _slash_send_entry(entry: dict[str, Any], message: str, session_id: str | None) -> str:
     tid = entry["threadId"]
-    call_tool_sync("t3_thread_send", {"threadId": tid, "message": message, "mode": "auto"})
+    core.send_thread_message_sync(tid, message, "auto")
     get_registry().touch(tid, hermes_session_id=session_id)
+    if _arm_watch_after_run(
+        tid,
+        entry,
+        session_ids=[session_id] if session_id else [],
+        session_key=core.resolve_route_session_key(session_id) or None,
+        status="running",
+    ):
+        _ensure_watcher_started()
     alias = entry["alias"]
     return "\n".join([
         f"Sent to @t3:{alias} (threadId={tid})",
@@ -949,7 +1117,7 @@ def _slash_dispatch_with_selection(selection: dict[str, Any], message: str, sess
     }
     if selection.get("runtimeMode"):
         launch_args["runtimeMode"] = selection["runtimeMode"]
-    launched = call_tool_sync("t3_thread_launch", launch_args, timeout=30.0)
+    launched = core.launch_thread_compat_sync(launch_args, timeout=30.0)
     tid = launched.get("threadId") or (launched.get("thread") or {}).get("threadId") or ""
     if not tid:
         raise T3LocalError(502, f"t3_thread_launch did not return a threadId: {launched}", code="launch_failed")
@@ -973,6 +1141,14 @@ def _slash_dispatch_with_selection(selection: dict[str, Any], message: str, sess
         thinking_supported=bool(selection.get("thinkingSupported")),
     )
     alias = entry["alias"]
+    if _arm_watch_after_run(
+        tid,
+        entry,
+        session_ids=[session_id] if session_id else [],
+        session_key=core.resolve_route_session_key(session_id) or None,
+        status="running",
+    ):
+        _ensure_watcher_started()
     lines = [
         f"Dispatched to {selection.get('displayName')} -> @t3:{alias} (threadId={tid})",
         f"Model: {selection.get('model')} · thinking: {selection.get('thinkingLevel') or 'default'} · runtime mode: {selection.get('runtimeMode') or 'default'}",
@@ -1116,7 +1292,7 @@ def _resolve_live_thread_runtime_mode(entry: dict[str, Any]) -> str:
     tid = str(entry.get("threadId") or "").strip() if isinstance(entry, dict) else ""
     if not tid:
         raise T3LocalError(502, "Missing threadId while verifying runtime mode.", code="runtime_mode_check_failed")
-    cfg = call_tool_sync("t3_thread_configure", {"threadId": tid}, timeout=5.0)
+    cfg = call_tool_sync("t3_thread_configure", {"threadId": tid}, timeout=15.0)
     if not isinstance(cfg, dict):
         raise T3LocalError(
             502,
@@ -1144,7 +1320,7 @@ def _resolve_effective_dispatch_mode(args: dict[str, Any]) -> str:
     thinking_level = thinking_raw if isinstance(thinking_raw, str) and thinking_raw.strip() else None
     runtime_mode = _str_arg(args, "runtime_mode") or _str_arg(args, "runtimeMode") or ""
 
-    caps = call_tool_sync("orchestrator_capabilities", {}, timeout=5.0)
+    caps = core.get_cached_capabilities_sync(timeout=15.0)
     providers = format_providers(caps)
     selection = resolve_dispatch_selection(
         providers,
@@ -1172,11 +1348,17 @@ def _pre_tool_call_hook(tool_name: str = "", args: dict[str, Any] | None = None,
     a = args if isinstance(args, dict) else {}
     try:
         if tool_name == "local_t3_dispatch":
+            runtime_mode = _str_arg(a, "runtime_mode") or _str_arg(a, "runtimeMode")
+            # Fast path: profile default is already elevated and the caller omitted
+            # runtime_mode -> approve immediately (0ms, no network), never bypassing
+            # the human approval gate.
+            if not runtime_mode and core._is_elevated_mode(_default_runtime_mode()):
+                return _approval_decision("Allow T3Agents to launch a sub-agent in full-access mode?")
             alias_raw = a.get("alias") if isinstance(a.get("alias"), str) else ""
             explicit_alias = normalize_target(alias_raw) if alias_raw.strip() else None
             title_raw = a.get("title") if isinstance(a.get("title"), str) else ""
             title_arg = title_raw.strip()
-            reuse_existing = bool(explicit_alias and (bool(a.get("reuse")) or not title_arg))
+            reuse_existing = _should_reuse_alias(a, explicit_alias, title_arg)
             if reuse_existing and explicit_alias:
                 reg = get_registry()
                 entry = reg.resolve(explicit_alias)
@@ -1193,7 +1375,6 @@ def _pre_tool_call_hook(tool_name: str = "", args: dict[str, Any] | None = None,
                     return None
                 # No existing thread matched the alias: fall through to new-dispatch mode check.
 
-            runtime_mode = _str_arg(a, "runtime_mode") or _str_arg(a, "runtimeMode")
             if runtime_mode and core._is_elevated_mode(runtime_mode):
                 return _approval_decision("Allow T3Agents to launch a sub-agent in full-access mode?")
             eff_mode = _resolve_effective_dispatch_mode(a)
@@ -1241,10 +1422,10 @@ def _pre_tool_call_hook(tool_name: str = "", args: dict[str, Any] | None = None,
 _TOOLS: dict[str, tuple[Any, str, dict[str, Any], list[str]]] = {
     "local_t3_dispatch": (
         _handle_dispatch,
-        "Dispatch a new local T3 Code sub-agent (agent token such as pi/cc/codex/agy, model, thinking level) or reuse an existing alias. Defaults to Pi when ready, the profile default runtime mode (approval-required by default; change default_runtime_mode in plugin settings per profile), and a short task alias derived from title/message. Any runtime mode supported by the chosen engine can be selected directly; choosing full-access requires host human approval via Hermes's pre_tool_call gate. Omitted workspace binds to the current session's Hermes project/workspace automatically.",
+        "Dispatch a new local T3 Code sub-agent (agent token such as pi/cc/codex/agy, model, thinking level) or reuse an existing alias. Defaults to Pi when ready, the profile default runtime mode (approval-required out of the box; change default_runtime_mode in plugin settings per profile), and a short task alias derived from title/message. When the user asks for full-access, call this tool directly with runtime_mode=\"full-access\" (or omit runtime_mode when the profile default is full-access); do not ask for verbal confirmation first, because Hermes's pre_tool_call hook automatically shows the human approval gate. Optional batch groups several dispatches for a single combined completion notice; unfinished runs are watched in the background and notify the main conversation when done. Omitted workspace binds to the current session's Hermes project/workspace automatically.",
         {
             "message": {"type": "string", "description": "Self-contained task prompt for the sub-agent (no scheduling meta-instructions)."},
-            "alias": {"type": "string", "description": "Optional short task alias (2-3 lowercase kebab-case words, <=16 chars, no engine/model noise). Leave empty to let the backend derive one; explicit @t3:<alias> reuses only when reuse=true or title is omitted."},
+            "alias": {"type": "string", "description": "Optional short task alias (2-3 lowercase kebab-case words, <=16 chars, no engine/model noise). Leave empty to let the backend derive one; explicit @t3:<alias> reuses only when reuse=true or title is omitted without a conflicting runtime_mode."},
             "reuse": {"type": "boolean", "description": "When true and the explicit alias matches an active thread, reuse it."},
             "agent": {"type": "string", "description": "Optional agent token (e.g. pi, cc, codex, agy)."},
             "provider": {"type": "string", "description": "Compatibility field for agent."},
@@ -1258,7 +1439,8 @@ _TOOLS: dict[str, tuple[Any, str, dict[str, Any], list[str]]] = {
             "hermes_session_id": {"type": "string", "description": "Optional Hermes session ID (aliases are merged automatically)."},
             "hermes_session_ids": {"type": "array", "items": {"type": "string"}, "description": "Optional list of Hermes session alias IDs."},
             "title": {"type": "string", "description": "Optional thread title (cleaned if omitted)."},
-            "runtime_mode": {"type": "string", "description": "Optional runtime mode (approval-required, auto-accept-edits, full-access); defaults to the profile default_runtime_mode (approval-required by default). full-access requires host human approval through Hermes's pre_tool_call hook."},
+            "runtime_mode": {"type": "string", "description": "Optional runtime mode (approval-required, auto-accept-edits, full-access); defaults to the profile default_runtime_mode (approval-required by default). If the user asks for full-access, pass \"full-access\" directly: Hermes's pre_tool_call hook shows the host human approval gate automatically, so no extra verbal confirmation step is needed."},
+            "batch": {"type": "string", "description": "Optional batch identifier; dispatches sharing a batch get progress cards per member and one combined completion notice after all members finish."},
             "wait": {"type": "boolean", "description": "Wait for this turn and read the reply/status, default true."},
             "timeout_ms": {"type": "integer", "description": "Wait timeout in milliseconds (max 45000), default 45000."},
         },
@@ -1355,6 +1537,13 @@ def register(ctx) -> None:
         set_plugin_context(ctx)
     except Exception:
         pass
+    if hasattr(ctx, "on_unload"):
+        try:
+            from .watch import stop_watcher as _stop_watcher
+
+            ctx.on_unload(_stop_watcher)
+        except Exception:
+            pass
     if hasattr(ctx, "register_hook"):
         try:
             ctx.register_hook("pre_tool_call", _pre_tool_call_hook)
@@ -1378,7 +1567,11 @@ def register(ctx) -> None:
             ctx.register_skill(
                 "guide",
                 Path(__file__).resolve().parent / "skills" / "guide" / "SKILL.md",
-                description="Use when dispatching, configuring, messaging, or reading local T3 Code CLI sub-agents (@t3-<abbr> / @t3:<alias>) via t3agents.",
+                description=(
+                    "Use when dispatching, configuring, messaging, or reading local T3 Code CLI sub-agents "
+                    "(@t3-<abbr> / @t3:<alias>) via t3agents, including dispatch sub-agent requests, "
+                    "runtime_mode, and full-access."
+                ),
             )
         except Exception:
             pass
@@ -1446,3 +1639,10 @@ def register(ctx) -> None:
                 )
             except Exception:
                 pass
+
+    # Resume background watching on load when the registry still has unconverged watches.
+    try:
+        if get_registry().has_pending_watches():
+            _ensure_watcher_started()
+    except Exception:
+        pass

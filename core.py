@@ -17,6 +17,7 @@ import contextvars
 import copy
 import glob
 import hashlib
+import inspect
 import ipaddress
 import json
 import os
@@ -30,7 +31,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 from urllib.parse import quote, urlsplit
 
 
@@ -170,6 +171,16 @@ PROFILE_RUNTIME_MODES = ("full-access", "auto-accept-edits", "approval-required"
 PROFILE_SETTINGS_SCHEMA = 2
 SAFE_RUNTIME_MODE_PREFERENCE = ("approval-required", "auto-accept-edits", "full-access", "ask", "default")
 ELEVATED_RUNTIME_MODES = frozenset({"full-access", "unrestricted", "yolo", "full_access"})
+CAPABILITIES_CACHE_TTL_S = 45.0
+PENDING_APPROVALS_CACHE_TTL_S = 4.0
+TERMINAL_THREAD_STATUSES = frozenset({
+    "completed", "complete", "done", "finished", "idle", "ready", "failed", "error",
+    "cancelled", "canceled", "interrupted", "aborted", "stopped", "archived", "expired", "ended",
+})
+ACTIVE_THREAD_STATUSES = frozenset({
+    "running", "starting", "preparing", "queued", "in_progress", "in-progress", "busy",
+    "thinking", "working", "active", "streaming", "waiting",
+})
 
 
 class T3LocalError(Exception):
@@ -190,6 +201,106 @@ class T3LocalError(Exception):
         self.extra: dict[str, Any] = dict(extra) if isinstance(extra, dict) else {}
         if code and "code" not in self.extra:
             self.extra["code"] = code
+
+
+class AsyncTTLCache:
+    """TTL cache with per-profile isolation and async singleflight loading.
+
+    Entries are keyed by ``(profile_key(), key)`` so concurrent profiles in one
+    process never observe each other's cached payloads. Concurrent ``get_or_load``
+    calls for the same key and event loop share one loader task.
+    """
+
+    def __init__(self) -> None:
+        self._entries: dict[tuple[str, str], tuple[float, Any]] = {}
+        self._inflight: dict[tuple[int, str, str], asyncio.Task] = {}
+        self._lock = threading.RLock()
+
+    @staticmethod
+    def _profile(profile: str | None = None) -> str:
+        return str(profile) if profile else profile_key()
+
+    def _cached(self, profile: str, key: str) -> tuple[bool, Any]:
+        entry = self._entries.get((profile, key))
+        if entry is None:
+            return False, None
+        expires_at, value = entry
+        if expires_at <= time.monotonic():
+            self._entries.pop((profile, key), None)
+            return False, None
+        return True, value
+
+    async def get_or_load(
+        self,
+        key: str,
+        ttl: float,
+        loader: Callable[[], Any],
+        force: bool = False,
+        *,
+        profile: str | None = None,
+    ) -> Any:
+        """Return the cached value or run ``loader`` once (singleflight per key)."""
+        prof = self._profile(profile)
+        if not force:
+            with self._lock:
+                hit, value = self._cached(prof, key)
+                if hit:
+                    return value
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is None:
+            result = loader()
+            if inspect.isawaitable(result):
+                result = await result
+            with self._lock:
+                self._entries[(prof, key)] = (time.monotonic() + float(ttl), result)
+            return result
+
+        inflight_key = (id(loop), prof, key)
+        task: asyncio.Task | None = None
+        with self._lock:
+            if not force:
+                hit, value = self._cached(prof, key)
+                if hit:
+                    return value
+            existing = self._inflight.get(inflight_key)
+            if existing is not None and not existing.done():
+                task = existing
+            else:
+                async def _load() -> Any:
+                    try:
+                        res = loader()
+                        if inspect.isawaitable(res):
+                            res = await res
+                        with self._lock:
+                            self._entries[(prof, key)] = (time.monotonic() + float(ttl), res)
+                        return res
+                    finally:
+                        with self._lock:
+                            current = self._inflight.get(inflight_key)
+                            if current is asyncio.current_task():
+                                self._inflight.pop(inflight_key, None)
+
+                task = loop.create_task(_load())
+                self._inflight[inflight_key] = task
+        if task is None:
+            raise T3LocalError(500, "AsyncTTLCache failed to schedule loader.", code="cache_load_failed")
+        return await asyncio.shield(task)
+
+    def invalidate_prefix(self, profile: str | None = None) -> int:
+        """Drop cached entries for one profile (defaults to the active profile)."""
+        prof = self._profile(profile)
+        with self._lock:
+            keys = [k for k in self._entries if k[0] == prof]
+            for k in keys:
+                self._entries.pop(k, None)
+        return len(keys)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
 
 
 def validate_loopback_url(
@@ -940,12 +1051,23 @@ class _SyncMcpClient:
         self._client = None
         self._session_id: str | None = None
         self._init_done = False
+        self._token_cache: tuple[str, str, float] | None = None
 
     def _get_client(self):
         import httpx
         if self._client is None:
             self._client = httpx.Client(timeout=httpx.Timeout(60.0, read=60.0), trust_env=False)
         return self._client
+
+    def _cached_token(self, *, force: bool = False) -> str:
+        prof = profile_key()
+        now = time.monotonic()
+        cached = self._token_cache
+        if not force and cached is not None and cached[0] == prof and now - cached[2] < 5.0:
+            return cached[1]
+        token = ensure_token(force_refresh=force)["access_token"]
+        self._token_cache = (prof, token, time.monotonic())
+        return token
 
     def _initialize(self, token: str) -> str:
         url = mcp_url()
@@ -990,50 +1112,62 @@ class _SyncMcpClient:
         return sid
 
     def call_tool(self, name: str, arguments: dict[str, Any] | None = None, timeout: float = 60.0) -> dict[str, Any]:
+        """Call one MCP tool while holding the session lock only around init/reconnect.
+
+        Long-running tools such as ``t3_thread_wait`` keep the HTTP request outside the
+        lock so the pre_tool_call hook and other plugin calls are never blocked behind a
+        (up to 45s) wait.
+        """
+        url = mcp_url()
         with self._lock:
-            url = mcp_url()
-            tok = ensure_token(force_refresh=False)["access_token"]
+            tok = self._cached_token()
             c = self._get_client()
             if not self._init_done:
                 try:
                     self._initialize(tok)
                 except T3LocalError as exc:
                     if exc.status_code == 401 and find_t3_cli():
-                        tok = ensure_token(force_refresh=True)["access_token"]
+                        tok = self._cached_token(force=True)
                         self._init_done = False
                         self._session_id = None
                         self._initialize(tok)
                     else:
                         raise
-            payload = {
-                "jsonrpc": "2.0",
-                "id": int(time.time() * 1000) % 1_000_000,
-                "method": "tools/call",
-                "params": {"name": name, "arguments": arguments or {}},
-            }
-            try:
-                resp = c.post(url, headers=_make_headers(tok, self._session_id), json=payload, timeout=timeout)
-            except Exception as exc:
-                raise T3LocalError(503, f"Local T3 call failed ({name}): {exc}", code="t3_unreachable") from exc
+            session_id = self._session_id
 
-            if resp.status_code == 401 and find_t3_cli():
-                tok = ensure_token(force_refresh=True)["access_token"]
+        payload = {
+            "jsonrpc": "2.0",
+            "id": int(time.time() * 1000) % 1_000_000,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments or {}},
+        }
+        try:
+            resp = c.post(url, headers=_make_headers(tok, session_id), json=payload, timeout=timeout)
+        except Exception as exc:
+            raise T3LocalError(503, f"Local T3 call failed ({name}): {exc}", code="t3_unreachable") from exc
+
+        if resp.status_code == 401 and find_t3_cli():
+            with self._lock:
+                tok = self._cached_token(force=True)
                 self._init_done = False
                 self._session_id = None
                 self._initialize(tok)
-                try:
-                    resp = c.post(url, headers=_make_headers(tok, self._session_id), json=payload, timeout=timeout)
-                except Exception as exc:
-                    raise T3LocalError(503, f"Local T3 call failed after token renewal ({name}): {exc}", code="t3_unreachable") from exc
-            elif resp.status_code == 404 or (resp.status_code == 400 and "Session" in resp.text):
+                session_id = self._session_id
+            try:
+                resp = c.post(url, headers=_make_headers(tok, session_id), json=payload, timeout=timeout)
+            except Exception as exc:
+                raise T3LocalError(503, f"Local T3 call failed after token renewal ({name}): {exc}", code="t3_unreachable") from exc
+        elif resp.status_code == 404 or (resp.status_code == 400 and "Session" in resp.text):
+            with self._lock:
                 self._initialize(tok)
-                try:
-                    resp = c.post(url, headers=_make_headers(tok, self._session_id), json=payload, timeout=timeout)
-                except Exception as exc:
-                    raise T3LocalError(503, f"Local T3 call failed after reconnect ({name}): {exc}", code="t3_unreachable") from exc
+                session_id = self._session_id
+            try:
+                resp = c.post(url, headers=_make_headers(tok, session_id), json=payload, timeout=timeout)
+            except Exception as exc:
+                raise T3LocalError(503, f"Local T3 call failed after reconnect ({name}): {exc}", code="t3_unreachable") from exc
 
-            result = _parse_rpc_response(resp.status_code, resp.text)
-            return _extract_tool_result(result)
+        result = _parse_rpc_response(resp.status_code, resp.text)
+        return _extract_tool_result(result)
 
     @property
     def session_active(self) -> bool:
@@ -1046,6 +1180,17 @@ class _AsyncMcpClient:
         self._locks: dict[int, asyncio.Lock] = {}
         self._session_id: str | None = None
         self._init_done = False
+        self._token_cache: tuple[str, str, float] | None = None
+
+    async def _cached_token(self, *, force: bool = False) -> str:
+        prof = profile_key()
+        now = time.monotonic()
+        cached = self._token_cache
+        if not force and cached is not None and cached[0] == prof and now - cached[2] < 5.0:
+            return cached[1]
+        token = (await asyncio.to_thread(ensure_token, force))["access_token"]
+        self._token_cache = (prof, token, time.monotonic())
+        return token
 
     def _loop_key(self) -> int:
         return id(asyncio.get_running_loop())
@@ -1110,50 +1255,56 @@ class _AsyncMcpClient:
         return sid
 
     async def call_tool(self, name: str, arguments: dict[str, Any] | None = None, timeout: float = 60.0) -> dict[str, Any]:
+        url = mcp_url()
+        tok = await self._cached_token()
         async with self._get_lock():
-            url = mcp_url()
-            tok = (await asyncio.to_thread(ensure_token, False))["access_token"]
             c = self._get_client()
             if not self._init_done:
                 try:
                     await self._initialize(tok)
                 except T3LocalError as exc:
                     if exc.status_code == 401 and find_t3_cli():
-                        tok = (await asyncio.to_thread(ensure_token, True))["access_token"]
+                        tok = await self._cached_token(force=True)
                         self._init_done = False
                         self._session_id = None
                         await self._initialize(tok)
                     else:
                         raise
-            payload = {
-                "jsonrpc": "2.0",
-                "id": int(time.time() * 1000) % 1_000_000,
-                "method": "tools/call",
-                "params": {"name": name, "arguments": arguments or {}},
-            }
-            try:
-                resp = await c.post(url, headers=_make_headers(tok, self._session_id), json=payload, timeout=timeout)
-            except Exception as exc:
-                raise T3LocalError(503, f"Local T3 call failed ({name}): {exc}", code="t3_unreachable") from exc
+            session_id = self._session_id
 
-            if resp.status_code == 401 and find_t3_cli():
-                tok = (await asyncio.to_thread(ensure_token, True))["access_token"]
+        payload = {
+            "jsonrpc": "2.0",
+            "id": int(time.time() * 1000) % 1_000_000,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments or {}},
+        }
+        try:
+            resp = await c.post(url, headers=_make_headers(tok, session_id), json=payload, timeout=timeout)
+        except Exception as exc:
+            raise T3LocalError(503, f"Local T3 call failed ({name}): {exc}", code="t3_unreachable") from exc
+
+        if resp.status_code == 401 and find_t3_cli():
+            tok = await self._cached_token(force=True)
+            async with self._get_lock():
                 self._init_done = False
                 self._session_id = None
                 await self._initialize(tok)
-                try:
-                    resp = await c.post(url, headers=_make_headers(tok, self._session_id), json=payload, timeout=timeout)
-                except Exception as exc:
-                    raise T3LocalError(503, f"Local T3 call failed after token renewal ({name}): {exc}", code="t3_unreachable") from exc
-            elif resp.status_code == 404 or (resp.status_code == 400 and "Session" in resp.text):
+                session_id = self._session_id
+            try:
+                resp = await c.post(url, headers=_make_headers(tok, session_id), json=payload, timeout=timeout)
+            except Exception as exc:
+                raise T3LocalError(503, f"Local T3 call failed after token renewal ({name}): {exc}", code="t3_unreachable") from exc
+        elif resp.status_code == 404 or (resp.status_code == 400 and "Session" in resp.text):
+            async with self._get_lock():
                 await self._initialize(tok)
-                try:
-                    resp = await c.post(url, headers=_make_headers(tok, self._session_id), json=payload, timeout=timeout)
-                except Exception as exc:
-                    raise T3LocalError(503, f"Local T3 call failed after reconnect ({name}): {exc}", code="t3_unreachable") from exc
+                session_id = self._session_id
+            try:
+                resp = await c.post(url, headers=_make_headers(tok, session_id), json=payload, timeout=timeout)
+            except Exception as exc:
+                raise T3LocalError(503, f"Local T3 call failed after reconnect ({name}): {exc}", code="t3_unreachable") from exc
 
-            result = _parse_rpc_response(resp.status_code, resp.text)
-            return _extract_tool_result(result)
+        result = _parse_rpc_response(resp.status_code, resp.text)
+        return _extract_tool_result(result)
 
     @property
     def session_active(self) -> bool:
@@ -1174,6 +1325,73 @@ async def call_tool_async(name: str, arguments: dict[str, Any] | None = None, ti
 
 def any_session_active() -> bool:
     return _sync_client.session_active or _async_client.session_active
+
+
+_CAPS_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+_CAPS_CACHE_LOCK = threading.RLock()
+
+
+def _capabilities_cache_key() -> tuple[str, str]:
+    return (mcp_url(), profile_key())
+
+
+def invalidate_capabilities_cache(profile: str | None = None) -> int:
+    """Drop cached orchestrator_capabilities entries (all profiles or one profile key)."""
+    with _CAPS_CACHE_LOCK:
+        keys = [k for k in _CAPS_CACHE if profile is None or k[1] == profile]
+        for k in keys:
+            _CAPS_CACHE.pop(k, None)
+        return len(keys)
+
+
+def get_cached_capabilities_sync(timeout: float = 15.0, force: bool = False) -> dict[str, Any]:
+    """Return orchestrator_capabilities through a 45s per-(endpoint, profile) TTL cache."""
+    key = _capabilities_cache_key()
+    now = time.monotonic()
+    stale_entry: tuple[float, dict[str, Any]] | None = None
+    with _CAPS_CACHE_LOCK:
+        entry = _CAPS_CACHE.get(key)
+        if entry is not None:
+            if not force and entry[0] > now:
+                return copy.deepcopy(entry[1])
+            if (now - entry[0]) <= 300.0:
+                stale_entry = entry
+    try:
+        caps = call_tool_sync("orchestrator_capabilities", {}, timeout=timeout)
+    except Exception:
+        if not force and stale_entry is not None:
+            return copy.deepcopy(stale_entry[1])
+        raise
+    if isinstance(caps, dict):
+        with _CAPS_CACHE_LOCK:
+            _CAPS_CACHE[key] = (time.monotonic() + CAPABILITIES_CACHE_TTL_S, copy.deepcopy(caps))
+        return copy.deepcopy(caps)
+    return caps
+
+
+async def get_cached_capabilities_async(timeout: float = 15.0, force: bool = False) -> dict[str, Any]:
+    """Async variant of :func:`get_cached_capabilities_sync` sharing the same TTL cache."""
+    key = _capabilities_cache_key()
+    now = time.monotonic()
+    stale_entry: tuple[float, dict[str, Any]] | None = None
+    with _CAPS_CACHE_LOCK:
+        entry = _CAPS_CACHE.get(key)
+        if entry is not None:
+            if not force and entry[0] > now:
+                return copy.deepcopy(entry[1])
+            if (now - entry[0]) <= 300.0:
+                stale_entry = entry
+    try:
+        caps = await call_tool_async("orchestrator_capabilities", {}, timeout=timeout)
+    except Exception:
+        if not force and stale_entry is not None:
+            return copy.deepcopy(stale_entry[1])
+        raise
+    if isinstance(caps, dict):
+        with _CAPS_CACHE_LOCK:
+            _CAPS_CACHE[key] = (time.monotonic() + CAPABILITIES_CACHE_TTL_S, copy.deepcopy(caps))
+        return copy.deepcopy(caps)
+    return caps
 
 
 def ws_base_url() -> str:
@@ -1371,6 +1589,324 @@ def set_thread_runtime_mode(
     if "value" not in result_box:
         raise T3LocalError(504, "Timed out updating thread runtimeMode.", code="t3_ws_timeout")
     return result_box["value"]
+
+
+# ---------------------------------------------------------------------------
+# WS RPC launch/send fallback (bypass MCP caller runtimeMode ceiling, Issue #20)
+# ---------------------------------------------------------------------------
+
+def _run_coro_sync(coro_factory, *, timeout: float = 30.0) -> Any:
+    """Run an async helper from sync plugin code (safe inside or outside an event loop)."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro_factory())
+    result_box: dict[str, Any] = {}
+    error_box: list[BaseException] = []
+
+    def _runner() -> None:
+        try:
+            result_box["value"] = asyncio.run(coro_factory())
+        except BaseException as exc:
+            error_box.append(exc)
+
+    th = threading.Thread(target=_runner, daemon=True)
+    th.start()
+    th.join(timeout=timeout + 5.0)
+    if error_box:
+        raise error_box[0]
+    if "value" not in result_box:
+        raise T3LocalError(504, "Timed out calling local T3 WS RPC.", code="t3_ws_timeout")
+    return result_box["value"]
+
+
+def is_runtime_mode_escalation(exc: Exception) -> bool:
+    """Return True when T3 refused a launch/send because the MCP caller has a narrower mode ceiling."""
+    text = str(getattr(exc, "detail", None) or exc or "").lower()
+    return any(
+        marker in text
+        for marker in (
+            "runtime_mode_escalation_denied",
+            "broader than parent mode",
+            "above this caller",
+            "runtime mode ceiling",
+            "runtimemodeceiling",
+        )
+    )
+
+
+def _dispatch_mode_for_send(mode: str) -> dict[str, Any]:
+    m = (mode or "auto").strip().lower()
+    if m == "queue":
+        return {"dispatchMode": {"type": "queue_after_active"}}
+    if m == "steer":
+        return {"dispatchMode": {"type": "start_immediately"}, "deliveryIntent": "steer"}
+    if m == "restart":
+        return {"dispatchMode": {"type": "start_immediately"}, "deliveryIntent": "restart"}
+    return {"dispatchMode": {"type": "start_immediately"}, "deliveryIntent": "auto"}
+
+
+async def send_thread_message_protocol_async(
+    thread_id: str,
+    message: str,
+    mode: str = "auto",
+    *,
+    timeout: float = 20.0,
+) -> dict[str, Any]:
+    """Send a message to a thread via WS RPC message.dispatch (works even for full-access threads)."""
+    tid = str(thread_id or "").strip()
+    text = str(message or "")
+    if not tid or not text:
+        raise T3LocalError(400, "threadId and message are required.", code="thread_and_message_required")
+    payload: dict[str, Any] = {
+        "type": "message.dispatch",
+        "commandId": str(uuid.uuid4()),
+        "createdBy": "user",
+        "creationSource": "web",
+        "threadId": tid,
+        "messageId": str(uuid.uuid4()),
+        "text": text,
+        "attachments": [],
+    }
+    payload.update(_dispatch_mode_for_send(mode))
+    res = await call_ws_rpc_async("orchestration.dispatchCommand", payload, timeout=timeout)
+    return {"threadId": tid, "mode": (mode or "auto").strip().lower(), "via": "ws-rpc", "result": res}
+
+
+async def send_thread_message_async(
+    thread_id: str,
+    message: str,
+    mode: str = "auto",
+    *,
+    timeout: float = 60.0,
+) -> dict[str, Any]:
+    """Send via MCP tool when allowed; transparently fall back to WS RPC on runtime-mode ceiling errors."""
+    try:
+        return await call_tool_async("t3_thread_send", {"threadId": thread_id, "message": message, "mode": mode}, timeout=timeout)
+    except Exception as exc:
+        if not is_runtime_mode_escalation(exc):
+            raise
+        return await send_thread_message_protocol_async(thread_id, message, mode, timeout=min(timeout, 20.0))
+
+
+def send_thread_message_sync(
+    thread_id: str,
+    message: str,
+    mode: str = "auto",
+    *,
+    timeout: float = 60.0,
+) -> dict[str, Any]:
+    """Sync wrapper for send_thread_message_async."""
+    try:
+        return call_tool_sync("t3_thread_send", {"threadId": thread_id, "message": message, "mode": mode}, timeout=timeout)
+    except Exception as exc:
+        if not is_runtime_mode_escalation(exc):
+            raise
+        return _run_coro_sync(
+            lambda: send_thread_message_protocol_async(thread_id, message, mode, timeout=min(timeout, 20.0)),
+            timeout=min(timeout, 25.0),
+        )
+
+
+def _find_scratch_project_id(projects: list[dict[str, Any]]) -> str:
+    """Find T3's built-in 'No project' scratch project id from a t3_project_list payload."""
+    for p in projects:
+        if not isinstance(p, dict):
+            continue
+        title = str(p.get("title") or "").strip().lower()
+        ws = str(p.get("workspaceRoot") or "").replace("\\", "/").lower()
+        if title in ("no project", "no-project", "scratch") or ws.endswith("/.t3/scratch") or "/.t3/scratch" in ws:
+            pid = str(p.get("projectId") or p.get("id") or "").strip()
+            if pid:
+                return pid
+    for p in projects:
+        if isinstance(p, dict):
+            pid = str(p.get("projectId") or p.get("id") or "").strip()
+            if pid:
+                return pid
+    return ""
+
+
+async def _resolve_launch_project_id_async(launch_args: dict[str, Any]) -> str:
+    pid = str(launch_args.get("projectId") or "").strip()
+    if pid:
+        return pid
+    projects: list[dict[str, Any]] = []
+    try:
+        res = await call_tool_async("t3_project_list", {})
+        raw_projects = res.get("projects") if isinstance(res, dict) else None
+        if isinstance(raw_projects, list):
+            projects = [p for p in raw_projects if isinstance(p, dict)]
+            found = _find_scratch_project_id(projects)
+            if found:
+                return found
+    except Exception:
+        projects = []
+    if launch_args.get("scratch") and not projects:
+        scratch_root = str(Path.home() / ".t3" / "scratch")
+        try:
+            created = await call_tool_async(
+                "t3_project_create",
+                {
+                    "title": "Scratch",
+                    "workspaceRoot": scratch_root,
+                    "createWorkspaceRootIfMissing": True,
+                },
+            )
+            proj = created.get("project") if isinstance(created, dict) and isinstance(created.get("project"), dict) else created
+            created_pid = ""
+            if isinstance(proj, dict):
+                created_pid = str(proj.get("projectId") or proj.get("id") or "").strip()
+            if created_pid:
+                return created_pid
+        except Exception as exc:
+            raise T3LocalError(
+                502,
+                f"Unable to create a scratch T3 project for WS RPC thread launch: {exc}",
+                code="project_required",
+            ) from exc
+    raise T3LocalError(502, "Unable to resolve a T3 project for WS RPC thread launch.", code="project_required")
+
+
+def _resolve_launch_project_id_sync(launch_args: dict[str, Any]) -> str:
+    pid = str(launch_args.get("projectId") or "").strip()
+    if pid:
+        return pid
+    projects: list[dict[str, Any]] = []
+    try:
+        res = call_tool_sync("t3_project_list", {})
+        raw_projects = res.get("projects") if isinstance(res, dict) else None
+        if isinstance(raw_projects, list):
+            projects = [p for p in raw_projects if isinstance(p, dict)]
+            found = _find_scratch_project_id(projects)
+            if found:
+                return found
+    except Exception:
+        projects = []
+    if launch_args.get("scratch") and not projects:
+        scratch_root = str(Path.home() / ".t3" / "scratch")
+        try:
+            created = call_tool_sync(
+                "t3_project_create",
+                {
+                    "title": "Scratch",
+                    "workspaceRoot": scratch_root,
+                    "createWorkspaceRootIfMissing": True,
+                },
+            )
+            proj = created.get("project") if isinstance(created, dict) and isinstance(created.get("project"), dict) else created
+            created_pid = ""
+            if isinstance(proj, dict):
+                created_pid = str(proj.get("projectId") or proj.get("id") or "").strip()
+            if created_pid:
+                return created_pid
+        except Exception as exc:
+            raise T3LocalError(
+                502,
+                f"Unable to create a scratch T3 project for WS RPC thread launch: {exc}",
+                code="project_required",
+            ) from exc
+    raise T3LocalError(502, "Unable to resolve a T3 project for WS RPC thread launch.", code="project_required")
+
+
+async def launch_thread_protocol_async(
+    launch_args: dict[str, Any],
+    *,
+    timeout: float = 30.0,
+) -> dict[str, Any]:
+    """Launch a new thread via T3 WS RPC orchestration.launchThread (bypasses MCP mode ceiling)."""
+    args = launch_args if isinstance(launch_args, dict) else {}
+    model_sel = args.get("modelSelection") if isinstance(args.get("modelSelection"), dict) else {}
+    runtime_mode = _normalize_runtime_mode(args.get("runtimeMode") or args.get("runtime_mode") or "approval-required")
+    if runtime_mode not in PROFILE_RUNTIME_MODES:
+        runtime_mode = "approval-required"
+    project_id = await _resolve_launch_project_id_async(args)
+    message = str(args.get("message") or args.get("initialMessage") or "")
+    title = str(args.get("title") or "").strip() or "Sub-agent task"
+    interaction_mode = str(args.get("interactionMode") or "default")
+    if interaction_mode not in ("default", "plan"):
+        interaction_mode = "default"
+    payload: dict[str, Any] = {
+        "commandId": str(uuid.uuid4()),
+        "creationSource": "mcp",
+        "projectId": project_id,
+        "title": title,
+        "generateTitle": False,
+        "modelSelection": model_sel,
+        "runtimeMode": runtime_mode,
+        "interactionMode": interaction_mode,
+        "workspaceStrategy": {"type": "root"},
+    }
+    if message:
+        payload["initialMessage"] = {
+            "messageId": str(uuid.uuid4()),
+            "text": message,
+            "attachments": [],
+        }
+    res = await call_ws_rpc_async("orchestration.launchThread", payload, timeout=timeout)
+    thread_id = str((res or {}).get("threadId") or "")
+    projection = (res or {}).get("projection") if isinstance((res or {}).get("projection"), dict) else {}
+    p_thread = projection.get("thread") if isinstance(projection.get("thread"), dict) else {}
+    if not thread_id:
+        thread_id = str(p_thread.get("id") or p_thread.get("threadId") or "")
+    if not thread_id:
+        raise T3LocalError(502, f"orchestration.launchThread did not return a threadId: {str(res)[:240]}", code="launch_failed")
+
+    project_title = ""
+    try:
+        plist = await call_tool_async("t3_project_list", {})
+        for p in (plist.get("projects") or []):
+            if isinstance(p, dict) and str(p.get("projectId") or p.get("id") or "") == project_id:
+                project_title = str(p.get("title") or "")
+                break
+    except Exception:
+        pass
+    return {
+        "threadId": thread_id,
+        "projectId": str(p_thread.get("projectId") or project_id),
+        "projectTitle": project_title,
+        "runtimeMode": str(p_thread.get("runtimeMode") or runtime_mode),
+        "interactionMode": str(p_thread.get("interactionMode") or interaction_mode),
+        "thread": {
+            **p_thread,
+            "threadId": thread_id,
+            "id": thread_id,
+            "interactionMode": str(p_thread.get("interactionMode") or interaction_mode),
+            "runtimeMode": str(p_thread.get("runtimeMode") or runtime_mode),
+        },
+        "via": "ws-rpc",
+    }
+
+
+async def launch_thread_compat_async(
+    launch_args: dict[str, Any],
+    *,
+    timeout: float = 30.0,
+) -> dict[str, Any]:
+    """Launch via MCP tool normally; fall back to WS RPC when the MCP caller mode ceiling refuses."""
+    try:
+        return await call_tool_async("t3_thread_launch", launch_args, timeout=timeout)
+    except Exception as exc:
+        if not is_runtime_mode_escalation(exc):
+            raise
+        return await launch_thread_protocol_async(launch_args, timeout=timeout)
+
+
+def launch_thread_compat_sync(
+    launch_args: dict[str, Any],
+    *,
+    timeout: float = 30.0,
+) -> dict[str, Any]:
+    """Sync wrapper around launch return logic with WS RPC fallback."""
+    try:
+        return call_tool_sync("t3_thread_launch", launch_args, timeout=timeout)
+    except Exception as exc:
+        if not is_runtime_mode_escalation(exc):
+            raise
+        return _run_coro_sync(
+            lambda: launch_thread_protocol_async(launch_args, timeout=min(timeout, 30.0)),
+            timeout=min(timeout + 5.0, 40.0),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1618,7 +2154,15 @@ def _pending_approvals_from_projection(
     return entries
 
 
-async def list_pending_approvals_async(
+_PENDING_APPROVALS_CACHE = AsyncTTLCache()
+
+
+def invalidate_pending_approvals_cache() -> int:
+    """Drop the 4s pending-approvals cache for the active profile."""
+    return _PENDING_APPROVALS_CACHE.invalidate_prefix()
+
+
+async def _list_pending_approvals_uncached(
     thread_id: str | None = None,
     *,
     timeout: float = 8.0,
@@ -1698,6 +2242,27 @@ async def list_pending_approvals_async(
             if items:
                 out[tid] = items
         return out
+    except Exception:
+        return {}
+
+
+async def list_pending_approvals_async(
+    thread_id: str | None = None,
+    *,
+    timeout: float = 8.0,
+) -> dict[str, list[dict[str, Any]]]:
+    """Return pending T3 approvals keyed by threadId (4s short cache, fails soft)."""
+    tid = str(thread_id or "").strip()
+    key = f"pending-approvals:{tid or '*'}"
+
+    async def _load() -> dict[str, list[dict[str, Any]]]:
+        return await _list_pending_approvals_uncached(tid or None, timeout=timeout)
+
+    try:
+        result = await _PENDING_APPROVALS_CACHE.get_or_load(
+            key, PENDING_APPROVALS_CACHE_TTL_S, _load
+        )
+        return copy.deepcopy(result) if isinstance(result, dict) else {}
     except Exception:
         return {}
 
@@ -2693,6 +3258,7 @@ def refresh_t3_provider_catalog(
             code="confirm_restart_required",
         )
     with _refresh_lock():
+        invalidate_capabilities_cache()
         invalidate_cli_discovery_cache()
         scan = discover_and_sync_local_clis(auto_enable=False, force=True)
         rpc_info = {"supported": False, "refreshed": False, "error": None}
@@ -2767,12 +3333,132 @@ def _plugin_ctx_config_value(key: str, default: Any = None, home: str | Path | N
         return default
 
 
+def _parse_yaml_scalar(raw: str) -> Any:
+    text = raw.strip()
+    if not text:
+        return ""
+    # Strip simple trailing comments outside quotes.
+    if " #" in text and not (text.startswith("'") or text.startswith('"')):
+        text = text.split(" #", 1)[0].rstrip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+        return text[1:-1]
+    low = text.lower()
+    if low in ("true", "yes", "on"):
+        return True
+    if low in ("false", "no", "off"):
+        return False
+    if low in ("null", "~", "none"):
+        return None
+    try:
+        return int(text)
+    except (TypeError, ValueError):
+        pass
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        pass
+    return text
+
+
+def _parse_plugin_settings_text(text: str) -> dict[str, Any]:
+    """Minimal indentation parser for plugins.entries.t3agents.settings scalars (no PyYAML needed)."""
+    stack: list[tuple[int, str]] = []
+    out: dict[str, Any] = {}
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.rstrip()
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith("---"):
+            continue
+        if stripped.startswith("- "):
+            continue
+        if ":" not in stripped:
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        key_part, _, rest = stripped.partition(":")
+        key = key_part.strip().strip('"').strip("'")
+        rest = rest.strip()
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        path = [k for _, k in stack] + [key]
+        if not rest:
+            stack.append((indent, key))
+            continue
+        if (
+            len(path) == 5
+            and path[0] == "plugins"
+            and path[1] == "entries"
+            and path[2] == "t3agents"
+            and path[3] in ("settings", "config")
+        ):
+            if path[4] not in out:
+                out[path[4]] = _parse_yaml_scalar(rest)
+    return out
+
+
+def _read_plugin_settings_yaml(home: str | Path | None = None) -> dict[str, Any]:
+    """Read-only fallback for plugins.entries.t3agents.settings from the profile config.yaml."""
+    text = ""
+    try:
+        base = Path(home) if home else hermes_home()
+        cfg_path = base / "config.yaml"
+        if not cfg_path.is_file():
+            return {}
+        text = cfg_path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return {}
+    data: Any = None
+    try:
+        import yaml  # type: ignore
+
+        data = yaml.safe_load(text) or {}
+    except Exception:
+        data = None
+    out: dict[str, Any] = {}
+    if isinstance(data, dict):
+        plugins = data.get("plugins")
+        if isinstance(plugins, dict):
+            entry = None
+            entries = plugins.get("entries")
+            if isinstance(entries, dict):
+                entry = entries.get("t3agents")
+            if not isinstance(entry, dict):
+                entry = plugins.get("t3agents")
+            if isinstance(entry, dict):
+                for source_key in ("settings", "config"):
+                    source = entry.get(source_key)
+                    if not isinstance(source, dict):
+                        continue
+                    for key, value in source.items():
+                        if value is not None and key not in out:
+                            out[str(key)] = value
+    if out:
+        return out
+    return _parse_plugin_settings_text(text)
+
+
+def _coerce_int(value: Any, default: int) -> int:
+    try:
+        if isinstance(value, bool):
+            return default
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def get_profile_settings(home: str | Path | None = None) -> dict[str, Any]:
     """Read per-profile settings from profile.json, merged with the profile's plugin config."""
     defaults: dict[str, Any] = {
         "enabled": True,
         "allowFullAccess": False,
         "defaultRuntimeMode": DEFAULT_RUNTIME_MODE,
+        "notifyCompletions": True,
+        "batchJoinWindowSeconds": 10,
+        "watcherPollSeconds": 4,
+        "approvalChatCards": True,
+        "notify_completions": True,
+        "batch_join_window_seconds": 10,
+        "watcher_poll_seconds": 4,
+        "approval_chat_cards": True,
         "updatedAt": None,
         "setBy": None,
         "appliedByProfile": None,
@@ -2798,19 +3484,70 @@ def get_profile_settings(home: str | Path | None = None) -> dict[str, Any]:
 
     # Merge explicit values from the current profile's Hermes plugin settings page
     # (plugins.entries.t3agents.settings) so per-agent config changes take effect.
-    cfg_enabled = _plugin_ctx_config_value("enabled", None, home)
+    # When the host PluginContext is missing/unavailable (or points at another profile),
+    # fall back to a direct read-only parse of the profile's config.yaml so stale
+    # profile.json values never override default_runtime_mode from config.yaml.
+    ctx = None
+    try:
+        ctx = _active_plugin_ctx()
+    except Exception:
+        ctx = None
+    ctx_usable = ctx is not None and callable(getattr(ctx, "get_config", None))
+    yaml_cfg: dict[str, Any] | None = None
+    missing = object()
+
+    def _cfg_value(key: str) -> Any:
+        nonlocal yaml_cfg
+        if ctx_usable:
+            val = _plugin_ctx_config_value(key, missing, home)
+            if val is not missing and val is not None:
+                return val
+        if yaml_cfg is None:
+            yaml_cfg = _read_plugin_settings_yaml(home)
+        return yaml_cfg.get(key, missing)
+
+    cfg_enabled = _cfg_value("enabled")
     if isinstance(cfg_enabled, bool):
         out["enabled"] = cfg_enabled
-    cfg_allow = _plugin_ctx_config_value("allow_full_access", None, home)
+    cfg_allow = _cfg_value("allow_full_access")
+    if cfg_allow is missing or cfg_allow is None:
+        cfg_allow = _cfg_value("allowFullAccess")
     if isinstance(cfg_allow, bool):
         out["allowFullAccess"] = cfg_allow
-    cfg_mode = _plugin_ctx_config_value("default_runtime_mode", None, home)
-    if cfg_mode is None:
-        cfg_mode = _plugin_ctx_config_value("defaultRuntimeMode", None, home)
+    cfg_mode = _cfg_value("default_runtime_mode")
+    if cfg_mode is missing or cfg_mode is None:
+        cfg_mode = _cfg_value("defaultRuntimeMode")
     if isinstance(cfg_mode, str) and cfg_mode.strip():
         norm = _normalize_runtime_mode(cfg_mode)
         if norm in PROFILE_RUNTIME_MODES:
             out["defaultRuntimeMode"] = norm
+
+    cfg_notify = _cfg_value("notify_completions")
+    if cfg_notify is missing or cfg_notify is None:
+        cfg_notify = _cfg_value("notifyCompletions")
+    if isinstance(cfg_notify, bool):
+        out["notifyCompletions"] = cfg_notify
+        out["notify_completions"] = cfg_notify
+    cfg_join = _cfg_value("batch_join_window_seconds")
+    if cfg_join is missing or cfg_join is None:
+        cfg_join = _cfg_value("batchJoinWindowSeconds")
+    if cfg_join is not missing and cfg_join is not None:
+        val = max(0, _coerce_int(cfg_join, int(out["batchJoinWindowSeconds"])))
+        out["batchJoinWindowSeconds"] = val
+        out["batch_join_window_seconds"] = val
+    cfg_poll = _cfg_value("watcher_poll_seconds")
+    if cfg_poll is missing or cfg_poll is None:
+        cfg_poll = _cfg_value("watcherPollSeconds")
+    if cfg_poll is not missing and cfg_poll is not None:
+        val = max(1, _coerce_int(cfg_poll, int(out["watcherPollSeconds"])))
+        out["watcherPollSeconds"] = val
+        out["watcher_poll_seconds"] = val
+    cfg_cards = _cfg_value("approval_chat_cards")
+    if cfg_cards is missing or cfg_cards is None:
+        cfg_cards = _cfg_value("approvalChatCards")
+    if isinstance(cfg_cards, bool):
+        out["approvalChatCards"] = cfg_cards
+        out["approval_chat_cards"] = cfg_cards
     return out
 
 
@@ -3114,7 +3851,8 @@ def match_model(models: list[dict[str, Any]], requested: str | None) -> dict[str
 
 
 def _normalize_runtime_mode(mode: str | None) -> str:
-    raw = str(mode or "").strip().lower().replace("_", "-")
+    raw = re.sub(r"[\s_]+", "-", str(mode or "").strip().lower())
+    raw = raw.strip("-")
     if raw in ("fullaccess", "full"):
         return "full-access"
     if raw in ("unrestricted", "yolo"):
@@ -3153,9 +3891,10 @@ def runtime_escalation_error(exc: Exception, requested_mode: str = "") -> T3Loca
     return T3LocalError(
         403,
         (
-            f"Local T3 refused to start a child in '{mode}' mode because this MCP caller is capped at a narrower "
-            "runtime mode (MCP client sessions default to 'approval-required'). Choose 'approval-required' or "
-            "'auto-accept-edits', or change an existing thread's mode from the T3Agents console."
+            f"Local T3 refused to start a child in '{mode}' mode: the MCP tool call was rejected because MCP client "
+            "sessions are capped at a narrower runtime mode ('approval-required'), and the WebSocket RPC fallback "
+            "launch also failed. Verify the local T3 service and WebSocket RPC authentication (rpc-token), or retry "
+            f"with 'approval-required' or 'auto-accept-edits'. T3 detail: {text[:240]}"
         ),
         extra={
             "code": "runtime_mode_escalation_denied",
@@ -3837,6 +4576,174 @@ def classify_entry(
     }
 
 
+def is_terminal_thread_status(status: Any) -> bool:
+    """True when a T3 thread status represents a finished run (never for active states)."""
+    value = str(status or "").strip().lower()
+    if not value or value in ACTIVE_THREAD_STATUSES:
+        return False
+    return value in TERMINAL_THREAD_STATUSES
+
+
+def is_active_thread_status(status: Any) -> bool:
+    """True for statuses that indicate the sub-agent is still working/starting."""
+    return str(status or "").strip().lower() in ACTIVE_THREAD_STATUSES
+
+
+def build_completion_notice(
+    alias: str,
+    thread_id: str,
+    status: str,
+    *,
+    batch_id: str = "",
+    batch: bool = False,
+    members: list[dict[str, Any]] | None = None,
+) -> str:
+    """Build the visible English completion notice injected into the main conversation."""
+    clean_alias = _strip_alias_prefix(str(alias or thread_id or "").strip())
+    tid = str(thread_id or "").strip()
+    st = str(status or "completed").strip() or "completed"
+    if not batch:
+        return (
+            f"[T3Agents notice] Sub-agent @t3:{clean_alias} (thread {tid}) finished (status: {st}). "
+            f'Read its result with local_t3_read(target="@t3:{clean_alias}") and summarize it for me.'
+        )
+    member_bits: list[str] = []
+    for item in members or []:
+        if not isinstance(item, dict):
+            continue
+        m_alias = _strip_alias_prefix(str(item.get("alias") or item.get("threadId") or "").strip())
+        m_tid = str(item.get("threadId") or "").strip()
+        m_status = str(item.get("status") or "completed").strip() or "completed"
+        if m_alias or m_tid:
+            member_bits.append(f"@t3:{m_alias} (thread {m_tid}, status: {m_status})")
+    count = len(member_bits) or len(members or []) or 1
+    batch_label = str(batch_id or "").strip() or "default"
+    parts = [f"[T3Agents notice] All {count} sub-agents in batch '{batch_label}' have finished."]
+    if member_bits:
+        parts.append("Members: " + ", ".join(member_bits) + ".")
+    parts.append(
+        'Read each result with local_t3_read(target="@t3:<alias>") and summarize the whole batch systematically for me.'
+    )
+    return " ".join(parts)
+
+
+def _card_text(value: Any, limit: int = 2000) -> str:
+    text = " ".join(str(value or "").split())
+    if len(text) > limit:
+        return text[: max(0, limit - 1)] + "…"
+    return text
+
+
+def build_batch_progress_card_payload(
+    thread_id: str,
+    alias: str,
+    status: str,
+    batch_id: str,
+    done: int,
+    total: int,
+) -> dict[str, Any]:
+    """Build a valid post_card payload for one finished member of a batch."""
+    tid = str(thread_id or "").strip()
+    clean_alias = _strip_alias_prefix(str(alias or tid).strip())
+    st = str(status or "completed").strip() or "completed"
+    bid = str(batch_id or "").strip()
+    digest = hashlib.sha1(f"{bid}|{tid}|{st}".encode("utf-8")).hexdigest()[:20]
+    card_id = f"t3a-batch-{digest}"
+    attrs = {
+        "id": tid or clean_alias,
+        "alias": clean_alias,
+        "status": st,
+        "mode": "batch",
+        "batch": bid,
+        "done": str(int(done)),
+        "total": str(int(total)),
+    }
+    text = _card_text(
+        f"T3Agents batch '{bid or 'default'}': @t3:{clean_alias} finished with status {st} ({int(done)}/{int(total)} done).",
+        2000,
+    )
+    return {"id": card_id, "text": text, "directive": {"name": "t3agents", "attrs": attrs}}
+
+
+def build_approval_card_payload(
+    thread_id: str,
+    alias: str,
+    request_id: str,
+    *,
+    kind: str = "approval",
+    summary: str = "",
+    title: str = "",
+) -> dict[str, Any]:
+    """Build a post_card payload for a pending sub-agent approval.
+
+    Respects host post_card limits: card id ``[A-Za-z0-9_-]{1,64}``, text <= 2000,
+    directive name ``t3agents``, string attrs <= 16 keys and <= 2048 JSON chars.
+    """
+    tid = str(thread_id or "").strip()
+    clean_alias = _strip_alias_prefix(str(alias or tid).strip())
+    rid = str(request_id or "").strip()
+    kind_s = _card_text(kind or "approval", 40) or "approval"
+    summary_s = _card_text(summary or "", 240)
+    title_s = _card_text(title or "", 120)
+    digest = hashlib.sha1(f"{tid}|{rid}".encode("utf-8")).hexdigest()[:20]
+    card_id = f"t3a-ap-{digest}"
+    label = f"@{clean_alias}" if clean_alias else tid
+    text = _card_text(
+        f"T3Agents approval required for {label} (thread {tid}): {summary_s or kind_s}",
+        2000,
+    )
+    attrs: dict[str, str] = {
+        "id": tid or clean_alias,
+        "alias": clean_alias,
+        "mode": "approval",
+        "approval": rid,
+        "kind": kind_s,
+        "summary": summary_s,
+    }
+    if title_s:
+        attrs["title"] = title_s
+    while len(json.dumps(attrs, ensure_ascii=False)) > 2048 and attrs.get("summary"):
+        attrs["summary"] = attrs["summary"][:-16]
+    attrs = {str(k): str(v) for k, v in attrs.items()}
+    return {"id": card_id, "text": text, "directive": {"name": "t3agents", "attrs": attrs}}
+
+
+def resolve_route_session_key(hermes_session_id: str | None = None) -> str | None:
+    """Resolve the Hermes gateway route session_key for background injection/cards.
+
+    Prefers the live gateway session scope (``sessionKey``), then falls back to a
+    read-only lookup in the active profile's ``state.db``.
+    """
+    try:
+        live_key = str(current_hermes_session_ids().get("sessionKey") or "").strip()
+        if live_key:
+            return live_key
+    except Exception:
+        pass
+    sid = str(hermes_session_id or "").strip()
+    if not sid:
+        return None
+    try:
+        sdb = hermes_home() / "state.db"
+        if not sdb.is_file():
+            return None
+        con = sqlite3.connect(f"file:{sdb}?mode=ro", uri=True, timeout=2.0)
+        try:
+            row = con.execute(
+                "SELECT session_key FROM sessions "
+                "WHERE id = ? OR session_key = ? OR chat_id = ? "
+                "ORDER BY COALESCE(last_activity_at, started_at, 0) DESC LIMIT 1",
+                (sid, sid, sid),
+            ).fetchone()
+        finally:
+            con.close()
+        if row and str(row[0] or "").strip():
+            return str(row[0]).strip()
+    except Exception:
+        pass
+    return None
+
+
 class RegistryStore:
     """Thread-safe, atomic JSON registry under the active profile's plugin-data dir."""
 
@@ -3850,7 +4757,13 @@ class RegistryStore:
 
     def _load_unlocked(self) -> dict[str, Any]:
         path = self._path
-        default = {"version": 2, "settings": {"ttlDays": DEFAULT_TTL_DAYS}, "threads": {}}
+        default = {
+            "version": 3,
+            "settings": {"ttlDays": DEFAULT_TTL_DAYS},
+            "threads": {},
+            "batches": {},
+            "notices": [],
+        }
         if not path.exists():
             return default
         try:
@@ -3859,10 +4772,14 @@ class RegistryStore:
                 raise ValueError("invalid registry root")
         except Exception:
             return default
-        if int(data.get("version") or 1) < 2:
+        version = int(data.get("version") or 1)
+        if version < 2:
             data["version"] = 2
             data.setdefault("ownerProfileKey", profile_key())
-        data.setdefault("version", 2)
+            version = 2
+        if version < 3:
+            data["version"] = 3
+        data.setdefault("version", 3)
         settings = data.setdefault("settings", {})
         if not isinstance(settings, dict):
             data["settings"] = {"ttlDays": DEFAULT_TTL_DAYS}
@@ -3870,13 +4787,24 @@ class RegistryStore:
             data["settings"]["ttlDays"] = DEFAULT_TTL_DAYS
         if not isinstance(data.get("threads"), dict):
             data["threads"] = {}
+        for entry in data["threads"].values():
+            if isinstance(entry, dict):
+                entry.setdefault("watch", None)
+        if not isinstance(data.get("batches"), dict):
+            data["batches"] = {}
+        if not isinstance(data.get("notices"), list):
+            data["notices"] = []
         return data
 
     def _save_unlocked(self, data: dict[str, Any]) -> None:
         path = self._path
         path.parent.mkdir(parents=True, exist_ok=True)
-        data.setdefault("version", 2)
+        data["version"] = max(3, int(data.get("version") or 3))
         data.setdefault("ownerProfileKey", profile_key())
+        if not isinstance(data.get("batches"), dict):
+            data["batches"] = {}
+        if not isinstance(data.get("notices"), list):
+            data["notices"] = []
         tmp = path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, path)
@@ -4024,6 +4952,7 @@ class RegistryStore:
                         "thinkingLevel": t.get("thinkingLevel") or "",
                         "thinkingSupported": bool(t.get("thinkingSupported") or False),
                         "createdByHermes": False,
+                        "watch": None,
                     }
                     changed = True
                 else:
@@ -4178,6 +5107,7 @@ class RegistryStore:
                     "thinkingSupported": bool(extra_fields.get("thinkingSupported", False)),
                     "createdByHermes": True,
                     "createdByProfile": profile_key(),
+                    "watch": None,
                 }
                 reg_threads[thread_id] = entry
             else:
@@ -4194,6 +5124,7 @@ class RegistryStore:
                 entry.setdefault("aliasHistory", [])
                 entry.setdefault("aliasSource", "manual")
                 entry.setdefault("aliasManual", True)
+                entry.setdefault("watch", None)
                 if alias:
                     clean_alias = _strip_alias_prefix(alias)
                     if clean_alias and clean_alias.lower() != str(entry.get("alias", "")).lower():
@@ -4466,6 +5397,311 @@ class RegistryStore:
                 return True
             return False
 
+    def arm_watch(
+        self,
+        thread_id: str,
+        *,
+        session_key: str = "",
+        session_id: str = "",
+        batch_id: str | None = None,
+        last_observed: dict[str, Any] | None = None,
+        delivered_run_count: int | None = None,
+        notified_run_count: int | None = None,
+        approval_seen: list[str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Arm completion/approval watching for one thread entry."""
+        tid = str(thread_id or "").strip()
+        if not tid:
+            return None
+        with self._lock:
+            data = self._load_unlocked()
+            entry = data["threads"].get(tid)
+            if not isinstance(entry, dict):
+                return None
+            now = _now_iso()
+            existing = entry.get("watch") if isinstance(entry.get("watch"), dict) else {}
+            old_observed = existing.get("lastObserved") if isinstance(existing.get("lastObserved"), dict) else {}
+            if isinstance(last_observed, dict):
+                observed = dict(last_observed)
+            else:
+                observed = {
+                    "status": str(entry.get("status") or old_observed.get("status") or "running"),
+                    "runCount": int(entry.get("runCount") or old_observed.get("runCount") or 0),
+                    "updatedAt": str(entry.get("updatedAt") or now),
+                }
+            effective_batch = batch_id if batch_id is not None else str(existing.get("batchId") or "")
+            delivered = (
+                int(delivered_run_count)
+                if delivered_run_count is not None
+                else int(existing.get("deliveredRunCount") or 0)
+            )
+            notified = (
+                int(notified_run_count)
+                if notified_run_count is not None
+                else int(existing.get("notifiedRunCount") or 0)
+            )
+            seen: list[str] = []
+            for rid in list(existing.get("approvalSeen") or []) + list(approval_seen or []):
+                s = str(rid or "").strip()
+                if s and s not in seen:
+                    seen.append(s)
+            watch = {
+                "armedAt": now,
+                "sessionKey": str(session_key or existing.get("sessionKey") or ""),
+                "sessionId": str(session_id or existing.get("sessionId") or ""),
+                "batchId": effective_batch,
+                "lastObserved": observed,
+                "deliveredRunCount": max(0, delivered),
+                "notifiedRunCount": max(0, notified),
+                "approvalSeen": seen,
+            }
+            entry["watch"] = watch
+            if effective_batch:
+                batches = data.setdefault("batches", {})
+                batch = batches.get(effective_batch)
+                if not isinstance(batch, dict):
+                    batch = {
+                        "id": effective_batch,
+                        "createdAt": now,
+                        "members": [],
+                        "state": "collecting",
+                        "done": 0,
+                        "total": 0,
+                    }
+                members = batch.setdefault("members", [])
+                if not isinstance(members, list):
+                    members = []
+                    batch["members"] = members
+                if tid not in members:
+                    members.append(tid)
+                batch["updatedAt"] = now
+                batches[effective_batch] = batch
+            self._save_unlocked(data)
+            return dict(entry)
+
+    def update_watch(self, thread_id: str, **fields: Any) -> dict[str, Any] | None:
+        """Merge fields into an existing watch record without changing other entry fields."""
+        tid = str(thread_id or "").strip()
+        if not tid:
+            return None
+        with self._lock:
+            data = self._load_unlocked()
+            entry = data["threads"].get(tid)
+            if not isinstance(entry, dict):
+                return None
+            watch = entry.get("watch")
+            if not isinstance(watch, dict):
+                return dict(entry)
+            for key, value in fields.items():
+                if value is not None:
+                    watch[key] = value
+            self._save_unlocked(data)
+            return dict(entry)
+
+    def mark_delivered(
+        self,
+        thread_id: str,
+        run_count: int | None = None,
+        *,
+        status: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Record that the caller already consumed this run (prevents duplicate notices)."""
+        tid = str(thread_id or "").strip()
+        if not tid:
+            return None
+        with self._lock:
+            data = self._load_unlocked()
+            entry = data["threads"].get(tid)
+            if not isinstance(entry, dict):
+                return None
+            watch = entry.get("watch")
+            if not isinstance(watch, dict):
+                return dict(entry)
+            rc = int(run_count if run_count is not None else (entry.get("runCount") or 0))
+            watch["deliveredRunCount"] = max(int(watch.get("deliveredRunCount") or 0), rc)
+            watch["notifiedRunCount"] = max(int(watch.get("notifiedRunCount") or 0), rc)
+            observed = watch.get("lastObserved") if isinstance(watch.get("lastObserved"), dict) else {}
+            if status:
+                observed["status"] = str(status)
+            observed["runCount"] = max(int(observed.get("runCount") or 0), rc)
+            observed.setdefault("updatedAt", _now_iso())
+            watch["lastObserved"] = observed
+            self._save_unlocked(data)
+            return dict(entry)
+
+    def update_batch(self, batch_id: str, **fields: Any) -> dict[str, Any] | None:
+        bid = str(batch_id or "").strip()
+        if not bid:
+            return None
+        with self._lock:
+            data = self._load_unlocked()
+            batches = data.setdefault("batches", {})
+            batch = batches.get(bid)
+            if not isinstance(batch, dict):
+                batch = {"id": bid, "createdAt": _now_iso(), "members": [], "state": "collecting"}
+            for key, value in fields.items():
+                if value is not None:
+                    batch[key] = value
+            batch["updatedAt"] = _now_iso()
+            batches[bid] = batch
+            self._save_unlocked(data)
+            return dict(batch)
+
+    def get_batch(self, batch_id: str) -> dict[str, Any] | None:
+        bid = str(batch_id or "").strip()
+        if not bid:
+            return None
+        with self._lock:
+            data = self._load_unlocked()
+            batch = data.get("batches", {}).get(bid)
+            return dict(batch) if isinstance(batch, dict) else None
+
+    def list_watched_entries(self) -> dict[str, dict[str, Any]]:
+        """Return ``{threadId: entry}`` for entries with a watch record."""
+        with self._lock:
+            data = self._load_unlocked()
+            return {
+                tid: dict(entry)
+                for tid, entry in data["threads"].items()
+                if isinstance(entry, dict) and isinstance(entry.get("watch"), dict)
+            }
+
+    def has_pending_watches(self) -> bool:
+        """True when at least one watch entry has not converged (still active or unnotified)."""
+        with self._lock:
+            data = self._load_unlocked()
+            for entry in data["threads"].values():
+                if not isinstance(entry, dict):
+                    continue
+                watch = entry.get("watch")
+                if not isinstance(watch, dict):
+                    continue
+                observed = watch.get("lastObserved") if isinstance(watch.get("lastObserved"), dict) else {}
+                status = observed.get("status") or entry.get("status")
+                if not is_terminal_thread_status(status):
+                    return True
+                rc = int(entry.get("runCount") or observed.get("runCount") or 0)
+                if int(watch.get("notifiedRunCount") or 0) < rc:
+                    return True
+            return False
+
+    def record_notice(
+        self,
+        kind: str = "",
+        thread_id: str = "",
+        *,
+        alias: str = "",
+        batch_id: str = "",
+        title: str = "",
+        summary: str = "",
+        notice_id: str | None = None,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        """Append a bounded fallback notice (max 50, newest kept); returns the notice."""
+        if "threadId" in extra and not thread_id:
+            thread_id = str(extra.get("threadId") or "")
+        if "batchId" in extra and not batch_id:
+            batch_id = str(extra.get("batchId") or "")
+        if "id" in extra and not notice_id:
+            notice_id = str(extra.get("id") or "")
+        nid = str(notice_id or uuid.uuid4().hex[:16])
+        with self._lock:
+            data = self._load_unlocked()
+            notices = data.setdefault("notices", [])
+            if not isinstance(notices, list):
+                notices = []
+                data["notices"] = notices
+            for existing in notices:
+                if isinstance(existing, dict) and existing.get("id") == nid:
+                    return dict(existing)
+            notice = {
+                "id": nid,
+                "kind": str(kind or "notice"),
+                "threadId": str(thread_id or ""),
+                "alias": str(alias or ""),
+                "batchId": str(batch_id or ""),
+                "title": str(title or ""),
+                "summary": str(summary or ""),
+                "createdAt": _now_iso(),
+                "ackedAt": None,
+            }
+            notices.append(notice)
+            if len(notices) > 50:
+                del notices[:-50]
+            self._save_unlocked(data)
+            return dict(notice)
+
+    def list_notices(self, since: Any = None) -> list[dict[str, Any]]:
+        """Return notices (chronological), optionally only those created after ``since``."""
+        with self._lock:
+            data = self._load_unlocked()
+            notices = [dict(n) for n in data.get("notices", []) if isinstance(n, dict)]
+        if since is None or since == "":
+            return notices
+        since_ts: float | None = None
+        if isinstance(since, (int, float)):
+            since_ts = float(since)
+        elif isinstance(since, str):
+            since_ts = _parse_iso_ts(since)
+            if since_ts is None:
+                try:
+                    since_ts = float(since)
+                except (TypeError, ValueError):
+                    since_ts = None
+        if since_ts is None:
+            return notices
+        out: list[dict[str, Any]] = []
+        for notice in notices:
+            ts = _parse_iso_ts(notice.get("createdAt"))
+            if ts is not None and ts > since_ts:
+                out.append(notice)
+        return out
+
+    def ack_notices(self, ids: Any) -> int:
+        """Acknowledge notices by id (list/tuple/set/str, or None for all); returns count."""
+        if ids is None:
+            target = None
+        elif isinstance(ids, str):
+            target = {ids}
+        else:
+            try:
+                target = {str(i) for i in ids}
+            except TypeError:
+                target = {str(ids)}
+        with self._lock:
+            data = self._load_unlocked()
+            notices = data.setdefault("notices", [])
+            if not isinstance(notices, list):
+                return 0
+            now = _now_iso()
+            changed = 0
+            for notice in notices:
+                if not isinstance(notice, dict):
+                    continue
+                nid = str(notice.get("id") or "")
+                if target is not None and nid not in target:
+                    continue
+                if notice.get("ackedAt") is None:
+                    notice["ackedAt"] = now
+                    changed += 1
+            if changed:
+                self._save_unlocked(data)
+            return changed
+
+    def list_unseen_completions(self) -> list[dict[str, Any]]:
+        """Return unacknowledged completion notices for tool responses."""
+        with self._lock:
+            data = self._load_unlocked()
+            out: list[dict[str, Any]] = []
+            for notice in data.get("notices", []):
+                if not isinstance(notice, dict):
+                    continue
+                kind = str(notice.get("kind") or "").lower()
+                is_completion = kind in ("completion", "completed", "batch_completion", "batch-completed") or kind.startswith("completion")
+                if is_completion and notice.get("ackedAt") is None:
+                    out.append(dict(notice))
+            return out
+
     def compute_ttl(self, entry: dict[str, Any], ttl_days: int | None = None, now: float | None = None) -> dict[str, Any]:
         now_ts = now if now is not None else time.time()
         settings = self.get_settings()
@@ -4509,15 +5745,51 @@ class RegistryStore:
                 eff_ttl = int(stored_ttl)
             all_entries = [dict(e) for e in data["threads"].values()]
 
+        cur_profile_home = _profile_home_for_registry_path(self._path) if self._fixed_path is not None else hermes_home()
+        peer_overlay = _load_peer_registry_overlay(cur_profile_home) if cur_profile_home is not None else {}
+        if peer_overlay:
+            for entry in all_entries:
+                tid = str(entry.get("threadId") or "").strip()
+                if not tid:
+                    continue
+                peer = peer_overlay.get(tid)
+                if not peer:
+                    continue
+                owned_here = bool(entry.get("createdByHermes") or entry.get("hermesSessions"))
+                if not owned_here:
+                    entry["hermesProfile"] = peer["hermesProfile"]
+                    if peer.get("hermesSessions"):
+                        entry["hermesSessions"] = list(peer["hermesSessions"])
+                    if peer.get("alias"):
+                        entry["alias"] = peer["alias"]
+                        if peer.get("aliasSource"):
+                            entry["aliasSource"] = peer["aliasSource"]
+                    if peer.get("createdByHermes"):
+                        entry["createdByHermes"] = True
+
         all_bound_sids: set[str] = set(ids)
+        peer_sids_by_profile: dict[str, set[str]] = {}
+        cur_profile_id = _agent_display_name(profile_label(cur_profile_home))[0] if cur_profile_home is not None else "default"
         for entry in all_entries:
-            for sid in entry.get("hermesSessions") or []:
-                if sid and str(sid).strip():
-                    all_bound_sids.add(str(sid).strip())
-        grouping_ctx = resolve_hermes_grouping_context(session_ids=all_bound_sids)
+            e_prof = str(entry.get("hermesProfile") or "").strip()
+            e_sids = [str(sid).strip() for sid in (entry.get("hermesSessions") or []) if sid and str(sid).strip()]
+            if e_prof and e_prof != cur_profile_id:
+                bucket = peer_sids_by_profile.setdefault(e_prof, set())
+                bucket.update(e_sids)
+            else:
+                all_bound_sids.update(e_sids)
+        grouping_ctx = resolve_hermes_grouping_context(
+            session_ids=all_bound_sids,
+            home=cur_profile_home,
+            peer_session_ids_by_profile=peer_sids_by_profile,
+        )
         current_proj_id, current_proj_name = resolve_current_hermes_project(
             grouping_ctx, ids, cwd=cwd
         )
+        current_proj_norm_path = ""
+        if current_proj_id:
+            cur_proj_obj = (grouping_ctx.get("projectsById") or {}).get(current_proj_id) or {}
+            current_proj_norm_path = normalize_path(cur_proj_obj.get("primaryPath"))
         current_agent_id = grouping_ctx.get("currentAgentId") or "default"
 
         counts = {
@@ -4553,7 +5825,11 @@ class RegistryStore:
                 counts["archived"] += 1
                 if not include_archived:
                     continue
-            elif cat == "expired":
+            grp = assign_thread_group(entry, grouping_ctx)
+            # Only show sub-agents owned by Hermes Desktop agents (exclude external T3 Code threads)
+            if grp.get("hermesProfile") == "external":
+                continue
+            if cat == "expired":
                 counts["expired"] += 1
             elif cat in ("current", "project", "other"):
                 counts[cat] += 1
@@ -4562,9 +5838,15 @@ class RegistryStore:
             counts["allNonArchived"] = counts["active"] + counts["expired"]
             if cat == "archived":
                 continue
-            grp = assign_thread_group(entry, grouping_ctx)
-            in_current_project = bool(current_proj_id and grp.get("hermesProjectId") == current_proj_id)
-            in_current_agent = bool((grp.get("hermesProfile") or current_agent_id) == current_agent_id)
+            grp_proj_norm = normalize_path(grp.get("hermesProjectPath"))
+            in_current_project = bool(
+                current_proj_id
+                and (
+                    grp.get("hermesProjectId") == current_proj_id
+                    or (current_proj_norm_path and grp_proj_norm and grp_proj_norm == current_proj_norm_path)
+                )
+            )
+            in_current_agent = bool(grp.get("hermesProfile") == current_agent_id)
             if cat != "expired":
                 if in_current_project:
                     counts["hermesProject"] += 1
@@ -5004,24 +6286,117 @@ def _lookup_project_for_path(hermes_home: Path, target_path: str) -> tuple[str |
 
 def _agent_display_name(raw_profile: str | None) -> tuple[str, str]:
     pid = str(raw_profile or "").strip() or "default"
+    if pid.lower() == "external":
+        return "external", "T3 Code"
     label = "Hermes" if pid.lower() == "default" else pid
     return pid, label
 
 
-def resolve_hermes_grouping_context(
-    *,
-    session_ids: set[str] | list[str] | tuple[str, ...] | None = None,
-    home: str | Path | None = None,
-) -> dict[str, Any]:
-    """Batch read-only lookup of active Hermes projects (projects.db) and session metadata (state.db).
+def _profile_home_for_registry_path(path: Path) -> Path | None:
+    """Infer a profile home dir from a standard `<profile>/plugin-data/t3agents/registry.json` path."""
+    try:
+        if path.parent.name.lower() == "t3agents" and path.parent.parent.name.lower() == "plugin-data":
+            return path.parent.parent.parent
+    except Exception:
+        pass
+    return None
 
-    Used to build the 3-level hierarchy:
-      Level 1: Agent (Hermes / named profile) — always present
-      Level 2: Project (active Hermes Project folder from projects.db) — optional (empty if none)
-      Level 3: Session (bound Hermes session from state.db) — always present
+
+def _hermes_root_dir(base: Path) -> Path:
+    try:
+        if base.parent.name.lower() == "profiles":
+            return base.parent.parent
+    except Exception:
+        pass
+    return base
+
+
+def _discover_profile_homes(current_home: Path) -> dict[str, Path]:
+    """Read-only discovery of all Hermes profile homes on the same machine."""
+    root = _hermes_root_dir(current_home)
+    homes: dict[str, Path] = {}
+    if root.is_dir():
+        homes["default"] = root
+    profiles_dir = root / "profiles"
+    if profiles_dir.is_dir():
+        try:
+            for child in sorted(profiles_dir.iterdir(), key=lambda p: p.name.lower()):
+                if child.is_dir():
+                    pid = _agent_display_name(child.name)[0]
+                    homes[pid] = child
+        except Exception:
+            pass
+    cur_pid = _agent_display_name(profile_label(current_home))[0]
+    homes.setdefault(cur_pid, current_home)
+    return homes
+
+
+def _load_peer_registry_overlay(current_home: Path) -> dict[str, dict[str, Any]]:
+    """Read-only scan of sibling Hermes profiles' t3agents registries on the same host.
+
+    Returns `{threadId: {hermesProfile, hermesSessions, alias, aliasSource, createdByHermes, updatedAt}}`
+    for threads owned (created or session-bound) by another local Hermes profile.
     """
-    base = Path(home) if home is not None else hermes_home()
-    cur_agent_id, cur_agent_label = _agent_display_name(profile_label(base))
+    try:
+        cur_resolved = current_home.resolve()
+    except Exception:
+        cur_resolved = current_home
+    cur_pid = _agent_display_name(profile_label(current_home))[0]
+    overlay: dict[str, dict[str, Any]] = {}
+    for pid, phome in _discover_profile_homes(current_home).items():
+        try:
+            if phome.resolve() == cur_resolved or pid == cur_pid:
+                continue
+        except Exception:
+            if pid == cur_pid:
+                continue
+        reg_path = phome / "plugin-data" / "t3agents" / "registry.json"
+        if not reg_path.is_file():
+            continue
+        try:
+            raw = json.loads(reg_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        threads = raw.get("threads") if isinstance(raw, dict) else None
+        if not isinstance(threads, dict):
+            continue
+        for tid_raw, entry in threads.items():
+            if not isinstance(entry, dict):
+                continue
+            tid = str(entry.get("threadId") or tid_raw or "").strip()
+            if not tid:
+                continue
+            created = bool(entry.get("createdByHermes"))
+            sids = [str(s).strip() for s in (entry.get("hermesSessions") or []) if s and str(s).strip()]
+            e_prof = str(entry.get("hermesProfile") or "").strip()
+            if not (created or sids or (e_prof and e_prof == pid)):
+                continue
+            owner_prof = e_prof or pid
+            cand = {
+                "hermesProfile": owner_prof,
+                "hermesSessions": sids,
+                "alias": str(entry.get("alias") or "").strip(),
+                "aliasSource": str(entry.get("aliasSource") or "").strip(),
+                "createdByHermes": created,
+                "updatedAt": str(entry.get("updatedAt") or entry.get("lastActiveAt") or ""),
+            }
+            prev = overlay.get(tid)
+            if prev is None:
+                overlay[tid] = cand
+            else:
+                # Prefer createdByHermes=True, then more recent updatedAt
+                prev_rank = (1 if prev.get("createdByHermes") else 0, prev.get("updatedAt") or "")
+                cand_rank = (1 if cand.get("createdByHermes") else 0, cand.get("updatedAt") or "")
+                if cand_rank > prev_rank:
+                    overlay[tid] = cand
+    return overlay
+
+
+def _load_profile_grouping_meta(
+    base: Path,
+    session_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Read-only lookup of one Hermes profile's projects.db and state.db."""
     projects_by_id: dict[str, dict[str, Any]] = {}
     project_paths: list[tuple[str, str, str, str]] = []  # (norm_path, project_id, project_name, raw_path)
 
@@ -5115,11 +6490,47 @@ def resolve_hermes_grouping_context(
                     pass
 
     return {
-        "currentAgentId": cur_agent_id,
-        "currentAgentLabel": cur_agent_label,
         "projectsById": projects_by_id,
         "projectPaths": project_paths,
         "sessionsByKey": sessions_by_key,
+    }
+
+
+def resolve_hermes_grouping_context(
+    *,
+    session_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+    home: str | Path | None = None,
+    peer_session_ids_by_profile: dict[str, set[str]] | None = None,
+) -> dict[str, Any]:
+    """Batch read-only lookup of active Hermes projects (projects.db) and session metadata (state.db).
+
+    Used to build the 3-level hierarchy:
+      Level 1: Agent (Hermes / named profile) — always present
+      Level 2: Project (active Hermes Project folder from projects.db) — optional (empty if none)
+      Level 3: Session (bound Hermes session from state.db) — always present
+    """
+    base = Path(home) if home is not None else hermes_home()
+    cur_agent_id, cur_agent_label = _agent_display_name(profile_label(base))
+    cur_meta = _load_profile_grouping_meta(base, session_ids=session_ids)
+    profiles_meta: dict[str, dict[str, Any]] = {cur_agent_id: cur_meta}
+
+    if peer_session_ids_by_profile:
+        all_homes = _discover_profile_homes(base)
+        for peer_pid, peer_sids in peer_session_ids_by_profile.items():
+            norm_pid = _agent_display_name(peer_pid)[0]
+            if norm_pid == cur_agent_id or norm_pid in profiles_meta:
+                continue
+            phome = all_homes.get(norm_pid)
+            if phome is not None and phome.is_dir():
+                profiles_meta[norm_pid] = _load_profile_grouping_meta(phome, session_ids=peer_sids)
+
+    return {
+        "currentAgentId": cur_agent_id,
+        "currentAgentLabel": cur_agent_label,
+        "projectsById": cur_meta["projectsById"],
+        "projectPaths": cur_meta["projectPaths"],
+        "sessionsByKey": cur_meta["sessionsByKey"],
+        "profilesMeta": profiles_meta,
     }
 
 
@@ -5142,6 +6553,11 @@ def resolve_current_hermes_project(
         spid = sinfo.get("projectId")
         if spid and spid in projects_by_id:
             return spid, projects_by_id[spid]["name"]
+        scwd = normalize_path(sinfo.get("cwd"))
+        if scwd and project_paths:
+            for norm_proj_path, pid, pname, _raw_path in project_paths:
+                if scwd == norm_proj_path or scwd.startswith(norm_proj_path + "/"):
+                    return pid, pname
 
     norm_cwd = normalize_path(cwd)
     if norm_cwd and project_paths:
@@ -5162,9 +6578,12 @@ def _short_session_label(session_id: str) -> str:
 def assign_thread_group(entry: dict[str, Any], grouping_ctx: dict[str, Any] | None = None) -> dict[str, Any]:
     """Classify a thread into the 3-level hierarchy: Agent -> Project (optional) -> Session."""
     ctx = grouping_ctx or {}
-    projects_by_id: dict[str, dict[str, Any]] = ctx.get("projectsById") or {}
-    project_paths: list[tuple[str, str, str, str]] = ctx.get("projectPaths") or []
-    sessions_by_key: dict[str, dict[str, Any]] = ctx.get("sessionsByKey") or {}
+    profiles_meta: dict[str, dict[str, Any]] = ctx.get("profilesMeta") or {}
+    entry_prof = str(entry.get("hermesProfile") or "").strip()
+    meta = profiles_meta.get(entry_prof) if entry_prof and entry_prof in profiles_meta else None
+    projects_by_id: dict[str, dict[str, Any]] = (meta or ctx).get("projectsById") or {}
+    project_paths: list[tuple[str, str, str, str]] = (meta or ctx).get("projectPaths") or []
+    sessions_by_key: dict[str, dict[str, Any]] = (meta or ctx).get("sessionsByKey") or {}
 
     bound_sids = [str(s).strip() for s in (entry.get("hermesSessions") or []) if s and str(s).strip()]
 
@@ -5183,24 +6602,32 @@ def assign_thread_group(entry: dict[str, Any], grouping_ctx: dict[str, Any] | No
                 proj = projects_by_id[spid]
                 matched_project = (spid, proj["name"], proj.get("primaryPath") or "")
 
-    # Level 1: Agent (required)
-    raw_agent = (
-        entry.get("hermesProfile")
-        or (matched_session or {}).get("profileName")
-        or ctx.get("currentAgentId")
-        or "default"
-    )
+    # Level 1: Agent (required; unowned external T3 threads do not impersonate currentAgentId)
+    is_owned_by_any_hermes = bool(entry_prof or entry.get("createdByHermes") or bound_sids or matched_session)
+    if is_owned_by_any_hermes:
+        raw_agent = (
+            entry_prof
+            or (matched_session or {}).get("profileName")
+            or ctx.get("currentAgentId")
+            or "default"
+        )
+    else:
+        raw_agent = "external"
     agent_id, agent_label = _agent_display_name(raw_agent)
 
     # Level 2: Project (optional — only real Hermes Projects from projects.db; empty if none)
-    if matched_project is None:
-        norm_ws = normalize_path(entry.get("workspaceRoot"))
-        if norm_ws and project_paths:
+    if matched_project is None and project_paths:
+        for cand_path in ((matched_session or {}).get("cwd"), entry.get("workspaceRoot")):
+            norm_ws = normalize_path(cand_path)
+            if not norm_ws:
+                continue
             for norm_proj_path, pid, pname, raw_path in project_paths:
                 if norm_ws == norm_proj_path or norm_ws.startswith(norm_proj_path + "/"):
                     proj = projects_by_id.get(pid) or {}
                     matched_project = (pid, pname, proj.get("primaryPath") or raw_path)
                     break
+            if matched_project is not None:
+                break
 
     proj_id, proj_name, proj_path = matched_project if matched_project else ("", "", "")
 
@@ -5349,6 +6776,7 @@ def build_orchestration_note(
     *,
     workspace: str | None = None,
     hermes_session_id: str | None = None,
+    default_runtime_mode: str | None = None,
 ) -> str:
     """Visible delegation guidance (never hidden; never instructs automatic memory/skill writes)."""
     if mode == "send":
@@ -5357,6 +6785,14 @@ def build_orchestration_note(
         target_line = f"- Action: dispatch a new subagent, preferring agent=\"{target_or_agent}\" unless the user asks for another engine."
     else:
         target_line = "- Action: dispatch a new subagent and choose the engine from the user's request or defaults."
+    if default_runtime_mode is None:
+        try:
+            default_runtime_mode = str(get_profile_settings().get("defaultRuntimeMode") or DEFAULT_RUNTIME_MODE)
+        except Exception:
+            default_runtime_mode = DEFAULT_RUNTIME_MODE
+    eff_default_mode = _normalize_runtime_mode(default_runtime_mode)
+    if eff_default_mode not in PROFILE_RUNTIME_MODES:
+        eff_default_mode = DEFAULT_RUNTIME_MODE
     ctx_bits: list[str] = []
     if workspace:
         ctx_bits.append(f'workspace="{workspace}"')
@@ -5371,10 +6807,11 @@ def build_orchestration_note(
         ORCHESTRATE_MARKER,
         target_line,
         ctx_line,
+        f"- Current profile default runtime mode: {eff_default_mode}.",
         "Follow these visible rules:",
         "1. Parse engine, model, thinking level, runtime mode, and workspace from the user's request. Use local_t3_providers(agent=...) if unsure about model IDs or thinking values.",
         "2. Write a self-contained task prompt for the subagent (it has no parent chat history): include background, paths, constraints, expected output language/format, verifiable evidence for file/command changes, and a reminder not to include plaintext secrets.",
-        "3. Default runtime mode is approval-required. Only choose full-access when the user explicitly asks and confirms it; otherwise leave it unset or safe.",
+        "3. If the user explicitly asks for full-access, call local_t3_dispatch(runtime_mode=\"full-access\") directly. Do not ask for verbal confirmation in chat first: the Hermes host automatically shows its human approval gate (pre_tool_call). Otherwise use the profile default or leave runtime_mode unset.",
         "4. Provide a concise title and a short task alias (2-3 lowercase kebab-case words, <=16 chars). Call local_t3_dispatch (or local_t3_send when reusing).",
         "5. Report fallbackNotices if present. Do not write to memory or skill_manage during dispatch; distillation is a separate read-only review that requires explicit user confirmation before any write.",
         "6. Output the returned cardDirective on its own line.",

@@ -87,6 +87,9 @@ const EN_MESSAGES = {
   'panel.badge_needs_setup': 'Setup needed',
   'panel.ttl_label': ttl => `TTL ${ttl}d`,
   'panel.quick_panel': 'Open quick panel',
+  'panel.sec_approval': 'Needs approval',
+  'panel.sec_running': 'Running',
+  'panel.sec_completed': 'Completed',
   'setup.title': 'Local T3 environment is not ready',
   'setup.issue_default': 'Local T3 service is not ready',
   'setup.no_providers': 'No ready local engine detected (such as Pi)',
@@ -272,6 +275,19 @@ const EN_MESSAGES = {
   'approval.declined': 'Request denied',
   'approval.notify_title': 'T3Agents approval required',
   'approval.notify_body': (alias, summary) => `@t3:${alias}: ${summary}`,
+  'directive.approval_title': 'Approval required',
+  'directive.allow_once': 'Allow once',
+  'directive.allow_session': 'Allow for session',
+  'directive.deny': 'Deny',
+  'directive.approval_handled': 'Handled',
+  'directive.batch_finished': (alias, done, total) => `@t3:${alias} finished (${done}/${total})`,
+  'directive.batch_progress': (alias, done, total) => `@t3:${alias} running (${done}/${total})`,
+  'notice.completed_title': 'T3Agents sub-agent finished',
+  'notice.completed_body': (alias, text) => `@t3:${alias}: ${text}`,
+  'notice.batch_title': 'T3Agents batch finished',
+  'notice.batch_body': (alias, text) => `@t3:${alias}: ${text}`,
+  'notice.generic_title': 'T3Agents update',
+  'notice.generic_body': (alias, text) => `@t3:${alias}: ${text}`,
 }
 
 const ZH_MESSAGES = {
@@ -339,6 +355,9 @@ const ZH_MESSAGES = {
   'panel.badge_needs_setup': '需配置',
   'panel.ttl_label': ttl => `TTL ${ttl}天`,
   'panel.quick_panel': '打开快捷面板',
+  'panel.sec_approval': '需要审批',
+  'panel.sec_running': '正在运行',
+  'panel.sec_completed': '已完成',
   'setup.title': '本地 T3 环境尚未就绪',
   'setup.issue_default': '本地 T3 服务未就绪',
   'setup.no_providers': '未检测到已就绪的本地引擎（如 Pi）',
@@ -524,6 +543,19 @@ const ZH_MESSAGES = {
   'approval.declined': '已拒绝',
   'approval.notify_title': 'T3Agents 子 Agent 需要审批',
   'approval.notify_body': (alias, summary) => `@t3:${alias}：${summary}`,
+  'directive.approval_title': '需要审批',
+  'directive.allow_once': '仅本次允许',
+  'directive.allow_session': '本会话内允许',
+  'directive.deny': '拒绝',
+  'directive.approval_handled': '已处理',
+  'directive.batch_finished': (alias, done, total) => `@t3:${alias} 已完成 (${done}/${total})`,
+  'directive.batch_progress': (alias, done, total) => `@t3:${alias} 进行中 (${done}/${total})`,
+  'notice.completed_title': 'T3Agents 子 Agent 已完成',
+  'notice.completed_body': (alias, text) => `@t3:${alias}：${text}`,
+  'notice.batch_title': 'T3Agents 批次已完成',
+  'notice.batch_body': (alias, text) => `@t3:${alias}：${text}`,
+  'notice.generic_title': 'T3Agents 更新',
+  'notice.generic_body': (alias, text) => `@t3:${alias}：${text}`,
 }
 
 function toNestedMessages(flat) {
@@ -1192,6 +1224,97 @@ function buildThreeLevelGroups(items, opts = {}) {
         })),
     }))
 }
+
+function groupCurrentSessionThreads(items) {
+  const approval = []
+  const running = []
+  const completed = []
+  for (const item of items || []) {
+    if (!item) continue
+    const needsApproval = Boolean(item.waitingForApproval) || pendingApprovalCountOf(item) > 0
+    if (needsApproval) {
+      approval.push(item)
+      continue
+    }
+    const st = String(item.status || '').toLowerCase()
+    const isRun =
+      st === 'running' ||
+      st === 'preparing' ||
+      st === 'starting' ||
+      st === 'queued' ||
+      st === 'working' ||
+      st === 'busy' ||
+      st === 'in_progress' ||
+      Boolean(item.waitingForInput)
+    if (isRun) {
+      running.push(item)
+    } else {
+      completed.push(item)
+    }
+  }
+  const sections = []
+  if (approval.length > 0) sections.push({ key: 'approval', labelKey: 'panel.sec_approval', items: approval })
+  if (running.length > 0) sections.push({ key: 'running', labelKey: 'panel.sec_running', items: running })
+  if (completed.length > 0) sections.push({ key: 'completed', labelKey: 'panel.sec_completed', items: completed })
+  return sections
+}
+
+// #24: scope isolation / state derivation / poll backoff helpers
+const POLL_BASE_MS = 8000
+const POLL_MAX_MS = 60000
+const ONBOARDING_STATUSES = ['loading', 'ready', 'stale', 'unhealthy']
+
+function buildScopeKey(connectionId, profile) {
+  const conn = String(connectionId || 'local').trim() || 'local'
+  const prof = String(profile || 'default').trim() || 'default'
+  return `${conn}::${prof}`
+}
+
+function isTransientApiError(err) {
+  if (!err) return false
+  const status = Number(err.status ?? err.statusCode ?? 0)
+  if (status === 408 || status === 502 || status === 503 || status === 504) return true
+  const code = String(err.code || '')
+  const message = typeof err === 'string' ? err : String(err.message || '')
+  const text = `${code} ${message}`.toLowerCase()
+  if (!text.trim()) return false
+  return /timeout|timed out|gateway_not_ready|superseded|econn|etimedout|enotfound|network|failed to fetch|fetch failed|unreachable|socket hang up|aborted/.test(text)
+}
+
+function deriveStateStatus(stateInfo, prevStatus, isError, isTransient) {
+  const prev = ONBOARDING_STATUSES.includes(prevStatus) ? prevStatus : 'loading'
+  if (stateInfo && typeof stateInfo === 'object') {
+    const raw = stateInfo.stateStatus
+    if (raw === 'stale' || stateInfo.stale === true || stateInfo.probeTimeout === true) return 'stale'
+    if (raw === 'unhealthy') return 'unhealthy'
+    if (raw === 'ok' || raw === 'ready' || raw === 'healthy') return 'ready'
+    return stateInfo.healthy === true ? 'ready' : 'unhealthy'
+  }
+  if (isError) {
+    if (isTransient) {
+      if (prev === 'unhealthy') return 'unhealthy'
+      return 'stale'
+    }
+    return 'unhealthy'
+  }
+  if (prev === 'ready' || prev === 'stale' || prev === 'unhealthy') return prev
+  return 'loading'
+}
+
+function shouldShowOnboarding(stateStatus, stateInfo) {
+  if (stateStatus === 'loading' || stateStatus === 'stale') return false
+  if (stateStatus === 'unhealthy') return true
+  if (stateStatus === 'ready') return stateInfo?.readyProviders === 0
+  return false
+}
+
+function nextPollDelayMs(consecutiveFailures, baseMs = POLL_BASE_MS) {
+  const base = Number(baseMs) > 0 ? Number(baseMs) : POLL_BASE_MS
+  const fails = Math.max(0, Math.floor(Number(consecutiveFailures) || 0))
+  if (fails <= 0) return Math.min(base, POLL_MAX_MS)
+  const ladder = [base, base * 2, Math.max(base * 2, 30000), POLL_MAX_MS]
+  return Math.min(ladder[Math.min(fails, ladder.length - 1)], POLL_MAX_MS)
+}
 // PURE_LOGIC_END
 
 // ---------------------------------------------------------------------------
@@ -1372,8 +1495,6 @@ async function api(path, opts = {}) {
     return res
   } catch (raw) {
     const err = normalizeApiError(raw)
-    if (err.status === 404) setStore({ profileUnavailable: true })
-    if (err.code === 'profile_disabled' || err.status === 423) setStore({ profileEnabled: false })
     throw err
   }
 }
@@ -1480,6 +1601,12 @@ const T3L_CSS = `
 .t3l-page-row-meta { display:flex; align-items:center; gap:6px; width:100%; min-width:0; padding-left:33px; font-size:11px; color:var(--ui-text-tertiary); overflow:hidden; }
 .t3l-page-row-model { flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .t3l-directive-card { margin:6px 0; max-width:560px; border-radius:12px; border:1px solid var(--ui-stroke-secondary); background:color-mix(in srgb, var(--ui-text-primary) 3%, transparent); padding:10px 12px; display:flex; align-items:center; gap:10px; }
+.t3l-directive-card[data-mode="approval"] { align-items:flex-start; border-color:color-mix(in srgb, var(--ui-status-warning, #e6b450) 32%, var(--ui-stroke-secondary)); background:color-mix(in srgb, var(--ui-status-warning, #e6b450) 6%, transparent); }
+.t3l-directive-card[data-handled="true"] { border-color:var(--ui-stroke-secondary); background:color-mix(in srgb, var(--ui-text-primary) 3%, transparent); }
+.t3l-directive-card-approval-actions { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.t3l-directive-batch { margin:4px 0; max-width:560px; border-radius:9px; border:1px solid var(--ui-stroke-secondary); background:color-mix(in srgb, var(--ui-text-primary) 2%, transparent); padding:5px 10px; display:flex; align-items:center; gap:8px; font-size:11.5px; color:var(--ui-text-tertiary); }
+.t3l-directive-batch-text { flex:1 1 0%; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--ui-text-secondary); }
+.t3l-directive-handled-tag { display:inline-flex; align-items:center; padding:1px 6px; border-radius:6px; font-size:10px; font-weight:500; color:var(--ui-text-tertiary); background:color-mix(in srgb, var(--ui-text-primary) 5%, transparent); }
 .t3l-empty-mark { width:48px; height:48px; border-radius:12px; background:color-mix(in srgb, var(--ui-text-primary) 5%, transparent); border:1px solid var(--ui-stroke-secondary); display:inline-flex; align-items:center; justify-content:center; flex-shrink:0; }
 .t3l-scan-btn { display:inline-flex; align-items:center; gap:3px; padding:2px 6px; border-radius:6px; border:1px solid transparent; background:transparent; color:var(--ui-text-tertiary); font-size:10.5px; cursor:pointer; }
 .t3l-scan-btn:hover:not(:disabled) { color:var(--ui-text-primary); background:var(--ui-control-hover-background); }
@@ -1507,6 +1634,8 @@ function injectStyles() {
 // ---------------------------------------------------------------------------
 
 const storeState = {
+  scopeKey: 'local::default',
+  connectionId: 'local',
   profile: 'default',
   profileKey: null,
   profileLabel: 'default',
@@ -1514,6 +1643,7 @@ const storeState = {
   profileUnavailable: false,
   allowFullAccess: false,
   defaultRuntimeMode: 'approval-required',
+  stateStatus: 'loading',
   threads: [],
   stateInfo: null,
   browserSession: null,
@@ -1542,10 +1672,69 @@ const storeState = {
 }
 
 const listeners = new Set()
-let inflightThreads = null
-let inflightMeta = null
 let pollTimer = null
+let pollGeneration = 0
+let pollFailures = 0
+let pollRounds = 0
+let visibilityBound = false
 let ttlInitialized = false
+
+// #24: per-scope snapshot cache + monotonic epoch/seq guards against stale responses
+let scopeEpoch = 0
+const inflight = { state: null, profile: null, providers: null, projects: null, threads: null }
+const resourceSeq = { state: 0, profile: 0, providers: 0, projects: 0, threads: 0 }
+const snapshotsByScope = new Map()
+const lastLoadedAtByScope = new Map()
+
+// #21/#22: /notices dedupe + cursor
+const seenNoticeIds = new Set()
+let lastNoticeSince = null
+let noticeFetchSeq = 0
+
+function defaultCounts() {
+  return { current: 0, project: 0, hermesProject: 0, agent: 0, other: 0, all: 0, allNonArchived: 0, active: 0, expired: 0, archived: 0, children: 0 }
+}
+
+function captureScopeSnapshot() {
+  const key = storeState.scopeKey
+  if (!key) return
+  snapshotsByScope.set(key, {
+    threads: storeState.threads,
+    counts: storeState.counts,
+    stateInfo: storeState.stateInfo,
+    providers: storeState.providers,
+    projects: storeState.projects,
+    loadedOnce: storeState.loadedOnce,
+    lastLoadedAt: lastLoadedAtByScope.get(key) || 0,
+    stateStatus: storeState.stateStatus,
+    profileUnavailable: storeState.profileUnavailable,
+    profileEnabled: storeState.profileEnabled,
+    profileLabel: storeState.profileLabel,
+    profileKey: storeState.profileKey,
+    allowFullAccess: storeState.allowFullAccess,
+    defaultRuntimeMode: storeState.defaultRuntimeMode,
+    settingsUrl: storeState.settingsUrl,
+    defaultProvider: storeState.defaultProvider,
+    defaultModel: storeState.defaultModel,
+    ttlDays: storeState.ttlDays,
+    modelSignature: storeState.modelSignature,
+    boundCount: storeState.boundCount,
+    expiredCount: storeState.expiredCount,
+  })
+}
+
+function isSameData(a, b) {
+  if (a === b) return true
+  if (a == null || b == null) return false
+  if (typeof a === 'object' || typeof b === 'object') {
+    try {
+      return JSON.stringify(a) === JSON.stringify(b)
+    } catch {
+      return false
+    }
+  }
+  return false
+}
 
 function emit() {
   for (const fn of listeners) {
@@ -1559,107 +1748,311 @@ function emit() {
 
 function setStore(patch) {
   Object.assign(storeState, patch)
+  captureScopeSnapshot()
   emit()
+}
+
+// Only emit when the snapshot fields actually changed; avoids needless full re-renders on poll.
+function applyPatch(patch) {
+  const changed = {}
+  let any = false
+  for (const key of Object.keys(patch || {})) {
+    if (!isSameData(storeState[key], patch[key])) {
+      changed[key] = patch[key]
+      any = true
+    }
+  }
+  if (!any) return false
+  Object.assign(storeState, changed)
+  captureScopeSnapshot()
+  emit()
+  return true
 }
 
 function isProfileBlocked() {
   return Boolean(storeState.profileUnavailable || storeState.profileEnabled === false)
 }
 
-async function refreshMeta() {
-  if (!CTX) return
-  if (inflightMeta) return inflightMeta
-  inflightMeta = Promise.allSettled([
-    api('/state'),
-    api('/profile'),
-    api('/providers'),
-    api('/projects'),
-  ])
-    .then(([st, prof, prov, proj]) => {
-      const patch = {}
-      if (st.status === 'fulfilled' && st.value) {
-        const val = st.value
-        patch.stateInfo = val
-        if (val.browserSession !== undefined) patch.browserSession = val.browserSession
-        const ttlValue = val.ttlDays ?? val.defaultTtlDays
-        if (!ttlInitialized && typeof ttlValue === 'number') {
-          patch.ttlDays = ttlValue
-          ttlInitialized = true
-        }
-        if (val.counts) patch.counts = val.counts
-        if (typeof val.boundCount === 'number') patch.boundCount = val.boundCount
-        if (typeof val.expiredCount === 'number') patch.expiredCount = val.expiredCount
-        if (val.modelSignature) patch.modelSignature = val.modelSignature
-        if (val.providersUpdatedAt) patch.providersUpdatedAt = val.providersUpdatedAt
-        if (Array.isArray(val.pendingEnable)) patch.pendingEnable = val.pendingEnable
-        if (typeof val.webBaseUrl === 'string' && isLoopbackUrl(val.webBaseUrl)) {
-          patch.settingsUrl = val.webBaseUrl.replace(/\/+$/, '') + '/settings/providers'
-        }
-        if (typeof val.profileEnabled === 'boolean') patch.profileEnabled = val.profileEnabled
-        if (typeof val.profileKey === 'string') patch.profileKey = val.profileKey
-        if (typeof val.profileLabel === 'string') patch.profileLabel = val.profileLabel
-        if (typeof val.allowFullAccess === 'boolean') patch.allowFullAccess = val.allowFullAccess
-        if (typeof val.defaultRuntimeMode === 'string') patch.defaultRuntimeMode = val.defaultRuntimeMode
-      }
-      if (prof.status === 'fulfilled' && prof.value) {
-        const p = prof.value
-        if (typeof p.enabled === 'boolean') patch.profileEnabled = p.enabled
-        if (typeof p.profileKey === 'string') patch.profileKey = p.profileKey
-        if (typeof p.profileLabel === 'string') patch.profileLabel = p.profileLabel
-        if (typeof p.allowFullAccess === 'boolean') patch.allowFullAccess = p.allowFullAccess
-        if (typeof p.defaultRuntimeMode === 'string') patch.defaultRuntimeMode = p.defaultRuntimeMode
-      }
-      if (prov.status === 'fulfilled' && prov.value) {
-        const pv = prov.value
-        const oldSig = storeState.modelSignature
-        const newSig = pv.modelSignature || null
-        patch.providers = pv.providers || []
-        if (pv.settingsUrl && isLoopbackUrl(pv.settingsUrl)) patch.settingsUrl = pv.settingsUrl
-        if (pv.defaultProvider !== undefined) patch.defaultProvider = pv.defaultProvider
-        if (pv.defaultModel !== undefined) patch.defaultModel = pv.defaultModel
-        if (newSig) patch.modelSignature = newSig
-        if (pv.refreshedAt) patch.providersUpdatedAt = pv.refreshedAt
-        if (Array.isArray(pv.pendingEnable)) patch.pendingEnable = pv.pendingEnable
-        if (diffModelSignature(oldSig, newSig)) {
-          notify('info', tr('models.updated'))
-        }
-      }
-      if (proj.status === 'fulfilled' && proj.value) {
-        patch.projects = proj.value.projects || []
-      }
-      if (Object.keys(patch).length > 0) setStore(patch)
+const META_TIMEOUTS = { state: 15000, profile: 12000, providers: 12000, projects: 10000, threads: 15000 }
+
+function switchScope(connectionId, profile) {
+  const conn = String(connectionId || 'local')
+  const nextKey = buildScopeKey(conn, profile)
+  if (nextKey === storeState.scopeKey && conn === storeState.connectionId && profile === storeState.profile) return false
+  captureScopeSnapshot()
+  scopeEpoch += 1
+  noticeFetchSeq += 1
+  pollFailures = 0
+  pollRounds = 0
+  lastNoticeSince = null
+  for (const key of Object.keys(inflight)) inflight[key] = null
+  for (const key of Object.keys(resourceSeq)) resourceSeq[key] += 1
+  const snap = snapshotsByScope.get(nextKey)
+  const base = {
+    scopeKey: nextKey,
+    connectionId: conn,
+    profile,
+    drawerStack: [],
+    composerMenuOpen: false,
+    composerMenuAnchor: null,
+    error: null,
+    loading: false,
+  }
+  if (snap) {
+    if (typeof snap.ttlDays === 'number') ttlInitialized = true
+    setStore({
+      ...base,
+      threads: snap.threads || [],
+      counts: snap.counts || defaultCounts(),
+      stateInfo: snap.stateInfo || null,
+      providers: snap.providers || [],
+      projects: snap.projects || [],
+      loadedOnce: Boolean(snap.loadedOnce),
+      stateStatus: snap.stateStatus || 'loading',
+      profileUnavailable: Boolean(snap.profileUnavailable),
+      profileEnabled: snap.profileEnabled !== false,
+      profileLabel: snap.profileLabel || profile,
+      profileKey: snap.profileKey || null,
+      allowFullAccess: Boolean(snap.allowFullAccess),
+      defaultRuntimeMode: snap.defaultRuntimeMode || 'approval-required',
+      settingsUrl: snap.settingsUrl || DEFAULT_SETTINGS_URL,
+      defaultProvider: snap.defaultProvider ?? null,
+      defaultModel: snap.defaultModel ?? null,
+      ttlDays: snap.ttlDays || 14,
+      modelSignature: snap.modelSignature ?? null,
+      boundCount: snap.boundCount ?? 0,
+      expiredCount: snap.expiredCount ?? 0,
     })
-    .finally(() => {
-      inflightMeta = null
+  } else {
+    ttlInitialized = false
+    setStore({
+      ...base,
+      threads: [],
+      providers: [],
+      projects: [],
+      stateInfo: null,
+      browserSession: null,
+      counts: defaultCounts(),
+      loadedOnce: false,
+      stateStatus: 'loading',
+      profileUnavailable: false,
+      profileEnabled: true,
+      profileLabel: profile,
+      profileKey: null,
+      allowFullAccess: false,
+      defaultRuntimeMode: 'approval-required',
+      settingsUrl: DEFAULT_SETTINGS_URL,
+      defaultProvider: null,
+      defaultModel: null,
+      ttlDays: 14,
+      modelSignature: null,
+      providersUpdatedAt: null,
+      pendingEnable: [],
+      lastScan: null,
+      boundCount: 0,
+      expiredCount: 0,
     })
-  return inflightMeta
+  }
+  return true
 }
 
-async function refreshProvidersLight() {
-  if (!CTX || isProfileBlocked()) return
-  try {
-    const oldSig = storeState.modelSignature
-    const pv = await api('/providers?refresh=false')
-    if (!pv) return
-    const newSig = pv.modelSignature || null
-    const patch = { providers: pv.providers || [] }
-    if (pv.settingsUrl && isLoopbackUrl(pv.settingsUrl)) patch.settingsUrl = pv.settingsUrl
-    if (newSig) patch.modelSignature = newSig
-    if (pv.refreshedAt) patch.providersUpdatedAt = pv.refreshedAt
-    if (Array.isArray(pv.pendingEnable)) patch.pendingEnable = pv.pendingEnable
-    setStore(patch)
-    if (diffModelSignature(oldSig, newSig)) {
-      notify('info', tr('models.updated'))
-    }
-  } catch {
-    // transient poll error; api() already handled 404/profile-disabled state
+function applyStateValue(val) {
+  if (!val || typeof val !== 'object') return
+  const patch = {}
+  patch.stateInfo = val
+  patch.stateStatus = deriveStateStatus(val, storeState.stateStatus, false, false)
+  patch.profileUnavailable = false
+  if (val.browserSession !== undefined) patch.browserSession = val.browserSession
+  const ttlValue = val.ttlDays ?? val.defaultTtlDays
+  if (!ttlInitialized && typeof ttlValue === 'number') {
+    patch.ttlDays = ttlValue
+    ttlInitialized = true
+  }
+  if (val.counts) patch.counts = val.counts
+  if (typeof val.boundCount === 'number') patch.boundCount = val.boundCount
+  if (typeof val.expiredCount === 'number') patch.expiredCount = val.expiredCount
+  if (val.modelSignature) patch.modelSignature = val.modelSignature
+  if (val.providersUpdatedAt) patch.providersUpdatedAt = val.providersUpdatedAt
+  if (Array.isArray(val.pendingEnable)) patch.pendingEnable = val.pendingEnable
+  if (typeof val.webBaseUrl === 'string' && isLoopbackUrl(val.webBaseUrl)) {
+    patch.settingsUrl = val.webBaseUrl.replace(/\/+$/, '') + '/settings/providers'
+  }
+  if (typeof val.profileEnabled === 'boolean') patch.profileEnabled = val.profileEnabled
+  if (typeof val.profileKey === 'string') patch.profileKey = val.profileKey
+  if (typeof val.profileLabel === 'string') patch.profileLabel = val.profileLabel
+  if (typeof val.allowFullAccess === 'boolean') patch.allowFullAccess = val.allowFullAccess
+  if (typeof val.defaultRuntimeMode === 'string') patch.defaultRuntimeMode = val.defaultRuntimeMode
+  lastLoadedAtByScope.set(storeState.scopeKey, Date.now())
+  applyPatch(patch)
+}
+
+function applyStateError(err) {
+  if (!err) return
+  const status = Number(err.status || 0)
+  const patch = {}
+  if (status === 404) patch.profileUnavailable = true
+  if (status === 423 || err.code === 'profile_disabled') patch.profileEnabled = false
+  patch.stateStatus = deriveStateStatus(null, storeState.stateStatus, true, isTransientApiError(err))
+  applyPatch(patch)
+}
+
+function applyProviderError(err) {
+  if (!err) return
+  const status = Number(err.status || 0)
+  if (status === 423 || err.code === 'profile_disabled') applyPatch({ profileEnabled: false })
+}
+
+function refreshStateResource(force = false) {
+  if (!CTX) return Promise.resolve(false)
+  if (inflight.state && !force) return inflight.state
+  const epoch = scopeEpoch
+  const seq = ++resourceSeq.state
+  const p = api('/state', { timeoutMs: META_TIMEOUTS.state })
+    .then(res => {
+      if (epoch !== scopeEpoch || seq !== resourceSeq.state) return false
+      applyStateValue(res)
+      return true
+    })
+    .catch(err => {
+      if (epoch !== scopeEpoch || seq !== resourceSeq.state) return false
+      applyStateError(err)
+      return false
+    })
+    .finally(() => {
+      if (inflight.state === p) inflight.state = null
+    })
+  inflight.state = p
+  return p
+}
+
+function refreshProfileResource(force = false) {
+  if (!CTX) return Promise.resolve(false)
+  if (inflight.profile && !force) return inflight.profile
+  const epoch = scopeEpoch
+  const seq = ++resourceSeq.profile
+  const p = api('/profile', { timeoutMs: META_TIMEOUTS.profile })
+    .then(pv => {
+      if (epoch !== scopeEpoch || seq !== resourceSeq.profile) return false
+      if (!pv || typeof pv !== 'object') return true
+      const patch = {}
+      if (typeof pv.enabled === 'boolean') patch.profileEnabled = pv.enabled
+      if (typeof pv.profileKey === 'string') patch.profileKey = pv.profileKey
+      if (typeof pv.profileLabel === 'string') patch.profileLabel = pv.profileLabel
+      if (typeof pv.allowFullAccess === 'boolean') patch.allowFullAccess = pv.allowFullAccess
+      if (typeof pv.defaultRuntimeMode === 'string') patch.defaultRuntimeMode = pv.defaultRuntimeMode
+      if (Object.keys(patch).length > 0) patch.profileUnavailable = false
+      if (Object.keys(patch).length > 0) applyPatch(patch)
+      else if (storeState.profileUnavailable) applyPatch({ profileUnavailable: false })
+      return true
+    })
+    .catch(err => {
+      if (epoch !== scopeEpoch || seq !== resourceSeq.profile) return false
+      if (err) {
+        const status = Number(err.status || 0)
+        if (status === 404) applyPatch({ profileUnavailable: true })
+        if (status === 423 || err.code === 'profile_disabled') applyPatch({ profileEnabled: false })
+      }
+      return false
+    })
+    .finally(() => {
+      if (inflight.profile === p) inflight.profile = null
+    })
+  inflight.profile = p
+  return p
+}
+
+function applyProvidersValue(pv) {
+  if (!pv || typeof pv !== 'object') return
+  const oldSig = storeState.modelSignature
+  const newSig = pv.modelSignature || null
+  const patch = { providers: pv.providers || [], profileUnavailable: false }
+  if (pv.settingsUrl && isLoopbackUrl(pv.settingsUrl)) patch.settingsUrl = pv.settingsUrl
+  if (pv.defaultProvider !== undefined) patch.defaultProvider = pv.defaultProvider
+  if (pv.defaultModel !== undefined) patch.defaultModel = pv.defaultModel
+  if (newSig) patch.modelSignature = newSig
+  if (pv.refreshedAt) patch.providersUpdatedAt = pv.refreshedAt
+  if (Array.isArray(pv.pendingEnable)) patch.pendingEnable = pv.pendingEnable
+  lastLoadedAtByScope.set(storeState.scopeKey, Date.now())
+  applyPatch(patch)
+  if (diffModelSignature(oldSig, newSig)) {
+    notify('info', tr('models.updated'))
   }
 }
 
-async function refreshThreads(opts = {}) {
-  if (!CTX) return []
-  if (inflightThreads && !opts.force) return inflightThreads
-  setStore({ loading: true })
+function refreshProvidersResource(force = false, path = '/providers') {
+  if (!CTX) return Promise.resolve(false)
+  if (inflight.providers && !force) return inflight.providers
+  const epoch = scopeEpoch
+  const seq = ++resourceSeq.providers
+  const p = api(path, { timeoutMs: META_TIMEOUTS.providers })
+    .then(pv => {
+      if (epoch !== scopeEpoch || seq !== resourceSeq.providers) return false
+      applyProvidersValue(pv)
+      return true
+    })
+    .catch(err => {
+      if (epoch !== scopeEpoch || seq !== resourceSeq.providers) return false
+      applyProviderError(err)
+      return false
+    })
+    .finally(() => {
+      if (inflight.providers === p) inflight.providers = null
+    })
+  inflight.providers = p
+  return p
+}
+
+function refreshProjectsResource(force = false) {
+  if (!CTX) return Promise.resolve(false)
+  if (inflight.projects && !force) return inflight.projects
+  const epoch = scopeEpoch
+  const seq = ++resourceSeq.projects
+  const p = api('/projects', { timeoutMs: META_TIMEOUTS.projects })
+    .then(res => {
+      if (epoch !== scopeEpoch || seq !== resourceSeq.projects) return false
+      const patch = { projects: res?.projects || [] }
+      if (storeState.profileUnavailable) patch.profileUnavailable = false
+      lastLoadedAtByScope.set(storeState.scopeKey, Date.now())
+      applyPatch(patch)
+      return true
+    })
+    .catch(err => {
+      if (epoch !== scopeEpoch || seq !== resourceSeq.projects) return false
+      applyProviderError(err)
+      return false
+    })
+    .finally(() => {
+      if (inflight.projects === p) inflight.projects = null
+    })
+  inflight.projects = p
+  return p
+}
+
+function refreshMeta(opts = {}) {
+  if (!CTX) return Promise.resolve([])
+  const force = opts.force === true
+  // Each endpoint lands independently so one slow/timed-out probe never blocks the rest.
+  return Promise.all([
+    refreshStateResource(force),
+    refreshProfileResource(force),
+    refreshProvidersResource(force),
+    refreshProjectsResource(force),
+  ])
+}
+
+function refreshProvidersLight(opts = {}) {
+  if (!CTX || isProfileBlocked()) return Promise.resolve(false)
+  return refreshProvidersResource(opts.force === true, '/providers?refresh=false')
+}
+
+function refreshThreads(opts = {}) {
+  if (!CTX) return Promise.resolve([])
+  const force = opts.force === true
+  const background = opts.background === true
+  if (inflight.threads && !force) return inflight.threads
+  const epoch = scopeEpoch
+  const seq = ++resourceSeq.threads
+  if (!background) applyPatch({ loading: true })
   const sessionIds = opts.sessionIds !== undefined ? opts.sessionIds : storeState.sessionIds
   const hermesSessionId = opts.hermesSessionId !== undefined ? opts.hermesSessionId : storeState.hermesSessionId
   const body = {
@@ -1670,11 +2063,13 @@ async function refreshThreads(opts = {}) {
     ttlDays: opts.ttlDays !== undefined ? opts.ttlDays : storeState.ttlDays,
     includeArchived: false,
   }
-  inflightThreads = api('/threads', {
+  const p = api('/threads', {
     method: 'POST',
     body: JSON.stringify(body),
+    timeoutMs: META_TIMEOUTS.threads,
   })
     .then(d => {
+      if (epoch !== scopeEpoch || seq !== resourceSeq.threads) return storeState.threads
       const patch = {
         threads: d?.threads || [],
         counts: d?.counts || storeState.counts,
@@ -1690,38 +2085,169 @@ async function refreshThreads(opts = {}) {
         patch.ttlDays = ttlValue
         ttlInitialized = true
       }
-      setStore(patch)
+      lastLoadedAtByScope.set(storeState.scopeKey, Date.now())
+      applyPatch(patch)
       notifyPendingApprovals(patch.threads)
       return patch.threads
     })
     .catch(e => {
-      setStore({
-        loading: false,
-        loadedOnce: true,
-        error: localizedError(e, tr),
-      })
-      return storeState.threads
+      if (epoch !== scopeEpoch || seq !== resourceSeq.threads) return storeState.threads
+      const patch = { loading: false, loadedOnce: true }
+      if (!isTransientApiError(e)) patch.error = localizedError(e, tr)
+      if (Number(e?.status || 0) === 423 || e?.code === 'profile_disabled') patch.profileEnabled = false
+      applyPatch(patch)
+      return null
     })
     .finally(() => {
-      inflightThreads = null
+      if (inflight.threads === p) inflight.threads = null
     })
-  return inflightThreads
+  inflight.threads = p
+  return p
+}
+
+function announceNotice(n) {
+  if (!n) return
+  const kind = String(n.kind || '').toLowerCase()
+  const alias = n.alias || (n.threadId ? displayAlias({ threadId: n.threadId }) : '?')
+  const detail = n.summary || n.title || n.batchId || ''
+  if (kind === 'approval') {
+    notify('warning', `${tr('approval.notify_title')}: ${tr('approval.notify_body', alias, detail)}`)
+    return
+  }
+  if (kind === 'batch') {
+    notify('success', `${tr('notice.batch_title')}: ${tr('notice.batch_body', alias, detail)}`)
+    return
+  }
+  if (kind === 'completed' || kind === 'done' || kind === 'finished') {
+    notify('success', `${tr('notice.completed_title')}: ${tr('notice.completed_body', alias, detail)}`)
+    return
+  }
+  notify('info', `${tr('notice.generic_title')}: ${tr('notice.generic_body', alias, detail)}`)
+}
+
+async function refreshNotices() {
+  if (!CTX || isProfileBlocked()) return true
+  const epoch = scopeEpoch
+  const seq = ++noticeFetchSeq
+  try {
+    const qs = lastNoticeSince ? `?since=${encodeURIComponent(lastNoticeSince)}` : ''
+    const res = await api(`/notices${qs}`, { timeoutMs: 8000 })
+    if (epoch !== scopeEpoch || seq !== noticeFetchSeq) return true
+    const list = Array.isArray(res?.notices) ? res.notices : []
+    const fresh = []
+    for (const n of list) {
+      const id = String(n?.id || '').trim()
+      if (!id || seenNoticeIds.has(id)) continue
+      seenNoticeIds.add(id)
+      fresh.push(n)
+      const ts = String(n?.createdAt || '')
+      if (ts && (!lastNoticeSince || ts > lastNoticeSince)) lastNoticeSince = ts
+    }
+    for (const n of fresh) announceNotice(n)
+    if (fresh.length > 0) {
+      const ids = fresh.map(n => String(n.id))
+      try {
+        await api('/notices/ack', { method: 'POST', body: JSON.stringify({ ids }), timeoutMs: 8000 })
+      } catch {
+        // legacy backend without /notices/ack
+      }
+    }
+    if (seenNoticeIds.size > 500) {
+      const keep = Array.from(seenNoticeIds).slice(-400)
+      seenNoticeIds.clear()
+      for (const id of keep) seenNoticeIds.add(id)
+    }
+    return true
+  } catch {
+    // 404 / unsupported endpoint on older backends: silently ignore
+    return true
+  }
+}
+
+function schedulePoll(delay) {
+  if (pollTimer) clearTimeout(pollTimer)
+  const gen = pollGeneration
+  pollTimer = setTimeout(() => {
+    pollTimer = null
+    if (gen !== pollGeneration) return
+    pollTick()
+  }, Math.max(1000, Number(delay) || POLL_BASE_MS))
+}
+
+function onVisibilityChange() {
+  if (typeof document === 'undefined' || document.hidden) return
+  pollFailures = 0
+  if (pollTimer) {
+    clearTimeout(pollTimer)
+    pollTimer = null
+  }
+  refreshMeta()
+  refreshThreads()
+  refreshNotices()
+  schedulePoll(nextPollDelayMs(0, POLL_BASE_MS))
+}
+
+async function pollTick() {
+  if (!CTX) {
+    schedulePoll(nextPollDelayMs(0, POLL_BASE_MS))
+    return
+  }
+  if (typeof document !== 'undefined' && document.hidden) {
+    schedulePoll(nextPollDelayMs(0, POLL_BASE_MS))
+    return
+  }
+  const epoch = scopeEpoch
+  pollRounds += 1
+  let ok = true
+  try {
+    const jobs = []
+    if (!isProfileBlocked()) {
+      jobs.push(refreshThreads({ background: true }))
+      if (pollRounds % 3 === 0) jobs.push(refreshProvidersLight())
+      jobs.push(refreshNotices())
+    }
+    if (storeState.stateStatus !== 'ready') {
+      jobs.push(refreshStateResource())
+    }
+    const results = await Promise.all(jobs)
+    ok = results.every(Boolean)
+  } catch {
+    ok = false
+  }
+  if (epoch !== scopeEpoch) {
+    pollFailures = 0
+  } else if (ok) {
+    pollFailures = 0
+  } else {
+    pollFailures += 1
+  }
+  schedulePoll(nextPollDelayMs(pollFailures, POLL_BASE_MS))
 }
 
 function ensurePolling() {
   if (pollTimer) return
+  if (!visibilityBound && typeof document !== 'undefined' && document.addEventListener) {
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    visibilityBound = true
+  }
+  pollGeneration += 1
+  pollRounds = 0
+  pollFailures = 0
   refreshMeta()
   refreshThreads()
-  pollTimer = setInterval(() => {
-    refreshThreads({ force: false })
-    refreshProvidersLight()
-  }, 8000)
+  refreshNotices()
+  schedulePoll(nextPollDelayMs(0, POLL_BASE_MS))
 }
 
 function stopPolling() {
+  pollGeneration += 1
   if (pollTimer) {
-    clearInterval(pollTimer)
+    clearTimeout(pollTimer)
     pollTimer = null
+  }
+  if (visibilityBound && typeof document !== 'undefined' && document.removeEventListener) {
+    document.removeEventListener('visibilitychange', onVisibilityChange)
+    visibilityBound = false
   }
 }
 
@@ -1736,13 +2262,27 @@ function useStore() {
   return storeState
 }
 
+function useHostSignalValue(signal) {
+  if (signal === undefined || signal === null) return undefined
+  if (typeof signal !== 'object' && typeof signal !== 'function') return signal
+  return useValue(signal)
+}
+
 function useHostContext() {
   const storedId = useValue(host.state.focusedStoredSessionId)
   const liveId = useValue(host.state.focusedSessionId)
   const cwd = useValue(host.state.cwd)
   const profile = useValue(host.state.profile)
   const focusedProfile = useValue(host.state.focusedSessionProfile)
+  const hostState = host.state || {}
+  const connectionIdRaw = useHostSignalValue(hostState.connectionId)
+  const gatewayRaw = useHostSignalValue(hostState.gateway)
+  const connectionFallback =
+    typeof hostState.connectionId === 'string' ? hostState.connectionId :
+    typeof hostState.gateway === 'string' ? hostState.gateway : 'local'
+  const connectionId = String(connectionIdRaw || gatewayRaw || connectionFallback || 'local')
   const effectiveProfile = String(focusedProfile || profile || 'default')
+  const scopeKey = buildScopeKey(connectionId, effectiveProfile)
   const sessionIds = useMemo(() => {
     const list = []
     for (const val of [storedId, liveId]) {
@@ -1752,30 +2292,29 @@ function useHostContext() {
   }, [storedId, liveId])
   const hermesSessionId = sessionIds.length > 0 ? sessionIds[0] : null
   const sessionKey = sessionIds.join('|')
+  const switchTimerRef = useRef(null)
+  const sessionTimerRef = useRef(null)
+  const lastScopeRef = useRef(storeState.scopeKey)
 
+  // Debounce (connection, profile, session) switches into one refresh burst; restore
+  // cached scope snapshots immediately so the UI never flashes "Setup needed".
   useEffect(() => {
-    if (storeState.profile !== effectiveProfile) {
-      ttlInitialized = false
-      setStore({
-        profile: effectiveProfile,
-        threads: [],
-        providers: [],
-        stateInfo: null,
-        browserSession: null,
-        drawerStack: [],
-        composerMenuOpen: false,
-        composerMenuAnchor: null,
-        error: null,
-        loadedOnce: false,
-        counts: { current: 0, project: 0, other: 0, all: 0, expired: 0, archived: 0, children: 0 },
-        modelSignature: null,
-        profileUnavailable: false,
-        profileEnabled: true,
-      })
-      refreshMeta()
+    if (storeState.scopeKey === scopeKey && storeState.profile === effectiveProfile && storeState.connectionId === connectionId) return
+    switchScope(connectionId, effectiveProfile)
+    if (switchTimerRef.current) clearTimeout(switchTimerRef.current)
+    switchTimerRef.current = setTimeout(() => {
+      switchTimerRef.current = null
+      refreshMeta({ force: true })
       refreshThreads({ force: true, hermesSessionId, sessionIds, cwd: cwd || null })
+      refreshNotices()
+    }, 180)
+    return () => {
+      if (switchTimerRef.current) {
+        clearTimeout(switchTimerRef.current)
+        switchTimerRef.current = null
+      }
     }
-  }, [effectiveProfile])
+  }, [scopeKey])
 
   useEffect(() => {
     const sessionChanged = storeState.hermesSessionId !== hermesSessionId
@@ -1784,12 +2323,24 @@ function useHostContext() {
     if (sessionChanged || cwdChanged || idsChanged) {
       setStore({ hermesSessionId, sessionIds, cwd: cwd || null })
     }
-    if (sessionChanged || idsChanged) {
-      refreshThreads({ force: true, hermesSessionId, sessionIds, cwd: cwd || null })
+    const scopeChanged = lastScopeRef.current !== scopeKey
+    lastScopeRef.current = scopeKey
+    if ((sessionChanged || idsChanged) && !scopeChanged) {
+      if (sessionTimerRef.current) clearTimeout(sessionTimerRef.current)
+      sessionTimerRef.current = setTimeout(() => {
+        sessionTimerRef.current = null
+        refreshThreads({ force: true, hermesSessionId, sessionIds, cwd: cwd || null })
+      }, 180)
     }
-  }, [sessionKey, cwd])
+    return () => {
+      if (sessionTimerRef.current) {
+        clearTimeout(sessionTimerRef.current)
+        sessionTimerRef.current = null
+      }
+    }
+  }, [sessionKey, cwd, scopeKey])
 
-  return { hermesSessionId, sessionIds, cwd: cwd || null, profile: effectiveProfile }
+  return { hermesSessionId, sessionIds, cwd: cwd || null, profile: effectiveProfile, connectionId, scopeKey }
 }
 
 const storeActions = {
@@ -1988,6 +2539,9 @@ const storeActions = {
     if (res?.enabled === false) setStore({ composerMenuOpen: false, composerMenuAnchor: null, drawerStack: [] })
     return res
   },
+  respondApproval(threadId, requestId, decision) {
+    return respondThreadApproval(threadId, requestId, decision, tr)
+  },
 }
 
 function insertIntoComposer(text) {
@@ -2012,6 +2566,24 @@ function submitToComposer(text) {
   }
   const inserted = insertIntoComposer(text)
   return { ok: inserted, submitted: false }
+}
+
+// #22 shared approval responder used by ThreadDetail and inline DirectiveCard.
+async function respondThreadApproval(threadId, requestId, decision, t) {
+  if (!threadId || !requestId || !decision) return false
+  const translate = typeof t === 'function' ? t : tr
+  try {
+    await api('/thread/approval/respond', {
+      method: 'POST',
+      body: JSON.stringify({ threadId, requestId, decision }),
+    })
+    notify('success', decision === 'decline' ? translate('approval.declined') : translate('approval.approved'))
+    await refreshThreads({ force: true })
+    return true
+  } catch (e) {
+    notify('error', localizedError(e, translate))
+    return false
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2336,7 +2908,7 @@ function EnvironmentSetupCard({ stateInfo, compact = false, t }) {
     if (retrying || ensuring) return
     setRetrying(true)
     try {
-      await Promise.all([refreshMeta(), refreshThreads({ force: true })])
+      await Promise.all([refreshMeta({ force: true }), refreshThreads({ force: true })])
     } finally {
       setRetrying(false)
     }
@@ -2347,7 +2919,7 @@ function EnvironmentSetupCard({ stateInfo, compact = false, t }) {
     setEnsuring(true)
     try {
       const res = await api('/service/ensure', { method: 'POST', body: '{}', timeoutMs: 60000 })
-      await Promise.all([refreshMeta(), refreshThreads({ force: true })])
+      await Promise.all([refreshMeta({ force: true }), refreshThreads({ force: true })])
       if (res?.ok && res?.healthy) {
         notify('success', t('setup.title'))
       } else {
@@ -3501,15 +4073,8 @@ function ThreadDetail({ threadId, canGoBack, onBack, onOpenThread, onSwitchThrea
     if (!rid || respondingApproval) return
     setRespondingApproval(rid)
     try {
-      await api('/thread/approval/respond', {
-        method: 'POST',
-        body: JSON.stringify({ threadId, requestId: rid, decision }),
-      })
-      notify('success', decision === 'decline' ? t('approval.declined') : t('approval.approved'))
-      await load({ initial: false })
-      refreshThreads({ force: true })
-    } catch (e) {
-      notify('error', localizedError(e, t))
+      const ok = await storeActions.respondApproval(threadId, rid, decision)
+      if (ok) await load({ initial: false })
     } finally {
       setRespondingApproval(null)
     }
@@ -3643,7 +4208,7 @@ function ThreadDetail({ threadId, canGoBack, onBack, onOpenThread, onSwitchThrea
                           type: 'button',
                           className: 't3l-btn-accent',
                           disabled: respondingApproval != null,
-                          onClick: () => respondApproval(ap, 'approve'),
+                          onClick: () => respondApproval(ap, 'accept'),
                           children: respondingApproval === ap.requestId ? t('approval.submitting') : t('approval.approve'),
                         }),
                         jsx('button', {
@@ -3961,7 +4526,10 @@ function ComposerActionButton() {
   const blocked = isProfileBlocked()
 
   const threads = useMemo(
-    () => (snap.threads || []).filter(x => x && !isSubagentChildThread(x) && !x.archived),
+    () =>
+      (snap.threads || []).filter(
+        x => x && !isSubagentChildThread(x) && !x.archived && !x.expired && x.inCurrentAgent !== false
+      ),
     [snap.threads]
   )
   const currentCount = useMemo(
@@ -4071,8 +4639,12 @@ function ComposerMenuPanel() {
   )
 
   useEffect(() => {
-    refreshThreads({ force: true })
-    refreshProvidersLight()
+    const last = lastLoadedAtByScope.get(storeState.scopeKey) || 0
+    const stale = !storeState.loadedOnce || Date.now() - last > 5000
+    if (stale) {
+      refreshThreads({ force: true })
+      refreshProvidersLight()
+    }
   }, [])
 
   const notifyError = e => notify('error', localizedError(e, t))
@@ -4092,7 +4664,7 @@ function ComposerMenuPanel() {
     }
   }
 
-  const showOnboarding = !snap.stateInfo || snap.stateInfo.healthy === false || snap.stateInfo.ok === false || snap.stateInfo.readyProviders === 0
+  const showOnboarding = shouldShowOnboarding(snap.stateStatus, snap.stateInfo)
 
   return jsxs(Fragment, {
     children: [
@@ -4237,7 +4809,28 @@ function ComposerMenuPanel() {
                   ],
                 }, item.threadId)
               }
-              if (tab === 'current') return currentList.map(renderRow)
+              if (tab === 'current') {
+                const sections = groupCurrentSessionThreads(currentList)
+                return sections.map((sec, idx) =>
+                  jsxs('div', {
+                    className: 'flex flex-col gap-0.5',
+                    style: idx > 0
+                      ? { marginTop: '6px', paddingTop: '6px', borderTop: '1px solid var(--ui-border-subtle)' }
+                      : undefined,
+                    children: [
+                      jsxs('div', {
+                        className: 't3l-switcher-group-label',
+                        style: { cursor: 'default', pointerEvents: 'none' },
+                        children: [
+                          jsx('span', { className: 'truncate', children: t(sec.labelKey) }),
+                          jsx('span', { className: 'shrink-0', children: String(sec.items.length) }),
+                        ],
+                      }),
+                      ...sec.items.map(renderRow),
+                    ],
+                  }, `cur-sec-${sec.key}`)
+                )
+              }
               if (tab === 'project') {
                 const sessions = projectTree.flatMap(ag => ag.projects.flatMap(pr => pr.sessions))
                 return sessions.map(sess => {
@@ -4340,7 +4933,15 @@ function ComposerMenuPanel() {
 function DirectiveCard({ attrs, streaming }) {
   const t = useT()
   const snap = useStore()
+  const mode = attrs?.mode || 'thread'
   const targetId = attrs?.id || attrs?.threadId || ''
+  const approvalId = String(attrs?.approval || attrs?.requestId || '')
+  const [handledDecision, setHandledDecision] = useState(null)
+  const [responding, setResponding] = useState(null)
+  useEffect(() => {
+    setHandledDecision(null)
+    setResponding(null)
+  }, [approvalId])
   const live = useMemo(() => {
     const list = snap.threads || []
     if (targetId) {
@@ -4355,6 +4956,126 @@ function DirectiveCard({ attrs, streaming }) {
   const status = live?.status || attrs?.status || (streaming ? 'running' : 'completed')
   const model = shortModel(live?.model || attrs?.model)
   const title = live?.title || attrs?.title || attrs?.preview || t('brand.name')
+
+  if (mode === 'batch') {
+    const done = Number(attrs?.done) || 0
+    const total = Number(attrs?.total) || 0
+    const rawStatus = String(attrs?.status || live?.status || '').toLowerCase()
+    const finished = rawStatus === 'completed' || rawStatus === 'done' || rawStatus === 'finished' || (total > 0 && done >= total)
+    const text = finished
+      ? t('directive.batch_finished', alias, done, total)
+      : t('directive.batch_progress', alias, done, total)
+    return jsxs('div', {
+      className: 't3l-directive-batch',
+      'data-finished': String(finished),
+      children: [
+        jsx('span', { className: 't3l-dot', style: { background: finished ? 'var(--ui-success, #3fb950)' : 'var(--ui-accent)' } }),
+        jsx('span', { className: 't3l-directive-batch-text', title: text, children: text }),
+        threadId
+          ? jsx('button', { type: 'button', className: 't3l-scan-btn', onClick: () => storeActions.openDrawer(threadId), children: t('panel.view') })
+          : null,
+      ],
+    })
+  }
+
+  if (mode === 'approval') {
+    const liveApproval = (Array.isArray(live?.pendingApprovals) ? live.pendingApprovals : []).find(ap => String(ap?.requestId || '') === approvalId) || null
+    const liveApprovals = Array.isArray(live?.pendingApprovals) ? live.pendingApprovals : null
+    const storeHasPending = liveApprovals
+      ? liveApprovals.some(ap => String(ap?.requestId || '') === approvalId)
+      : Boolean(live?.waitingForApproval || pendingApprovalCountOf(live) > 0)
+    const processedByStore = Boolean(live) && Boolean(approvalId) && !storeHasPending
+    const processed = Boolean(handledDecision) || processedByStore
+    const summary = attrs?.summary || liveApproval?.summary || liveApproval?.command || attrs?.kind || approvalId || t('directive.approval_title')
+    const kindLabel = attrs?.kind || liveApproval?.kind || ''
+    const busy = Boolean(responding)
+    const respond = async decision => {
+      if (busy || processed || !approvalId || !threadId) return
+      setResponding(decision)
+      try {
+        const ok = await storeActions.respondApproval(threadId, approvalId, decision)
+        if (ok) setHandledDecision(decision)
+      } finally {
+        setResponding(null)
+      }
+    }
+    const disabled = processed || busy || !approvalId || !threadId
+    return jsxs('div', {
+      className: 't3l-directive-card',
+      'data-mode': 'approval',
+      'data-handled': String(processed),
+      children: [
+        jsx(AgentAvatar, {
+          provider: live || attrs,
+          status: processed ? 'completed' : (live?.status || attrs?.status || 'waiting'),
+          waitingForInput: live?.waitingForInput,
+          t,
+        }),
+        jsxs('div', {
+          className: 'flex-1 min-w-0 flex flex-col gap-1.5',
+          children: [
+            jsxs('div', {
+              className: 'flex items-center gap-1.5 flex-wrap',
+              children: [
+                jsx('span', { className: 't3l-alias-badge', children: `@t3:${shorten(alias, 14)}` }),
+                jsx('span', { className: 'text-[12.5px] font-medium truncate', style: { color: 'var(--ui-text-primary)' }, children: t('directive.approval_title') }),
+                kindLabel
+                  ? jsx('span', { className: 'text-[10.5px]', style: { color: 'var(--ui-text-quaternary)' }, children: kindLabel })
+                  : null,
+                processed
+                  ? jsx('span', {
+                      className: 't3l-directive-handled-tag',
+                      children: handledDecision === 'decline' ? t('approval.declined') : t('directive.approval_handled'),
+                    })
+                  : null,
+              ],
+            }),
+            jsx('div', {
+              className: 'text-[11.5px] break-words',
+              style: { color: 'var(--ui-text-secondary)' },
+              title: String(summary),
+              children: String(summary),
+            }),
+            jsxs('div', {
+              className: 't3l-directive-card-approval-actions',
+              children: [
+                jsx('button', {
+                  type: 'button',
+                  className: 't3l-btn-accent',
+                  disabled,
+                  onClick: () => respond('accept'),
+                  children: responding === 'accept' ? t('approval.submitting') : t('directive.allow_once'),
+                }),
+                jsx('button', {
+                  type: 'button',
+                  className: 't3l-btn-soft',
+                  disabled,
+                  onClick: () => respond('acceptForSession'),
+                  children: responding === 'acceptForSession' ? t('approval.submitting') : t('directive.allow_session'),
+                }),
+                jsx('button', {
+                  type: 'button',
+                  className: 't3l-btn-soft',
+                  disabled,
+                  onClick: () => respond('decline'),
+                  children: t('directive.deny'),
+                }),
+                jsx('button', {
+                  type: 'button',
+                  className: 't3l-btn-soft ml-auto',
+                  disabled: !threadId,
+                  onClick: () => threadId && storeActions.openDrawer(threadId),
+                  title: t('panel.view_title'),
+                  children: t('panel.view'),
+                }),
+              ],
+            }),
+          ],
+        }),
+      ],
+    })
+  }
+
   const needsApproval = Boolean(live?.waitingForApproval || pendingApprovalCountOf(live) > 0)
   const metaText = [t(`status.${status}`), model].filter(Boolean).join(' · ')
   return jsxs('div', {
@@ -4665,7 +5386,7 @@ function T3LocalPage() {
     }
   }
 
-  const showOnboarding = !snap.stateInfo || snap.stateInfo.healthy === false || snap.stateInfo.ok === false || snap.stateInfo.readyProviders === 0
+  const showOnboarding = shouldShowOnboarding(snap.stateStatus, snap.stateInfo)
 
   return jsxs('div', {
     className: 't3l-page flex h-full w-full min-h-0 overflow-hidden text-[13px]',

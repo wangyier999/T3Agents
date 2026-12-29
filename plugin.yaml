@@ -2,12 +2,14 @@ name: t3agents
 label: T3Agents
 kind: standalone
 version: 0.10.0
-description: "Bridge Hermes Agent to locally installed coding-agent CLIs (Pi, Antigravity, Claude Code, Codex, OpenCode, and more) through the local T3 Code service on loopback (127.0.0.1/localhost/::1), with live model/thinking control, per-agent-profile enable and default_runtime_mode configuration, visible read-only distillation proposals, and no automatic memory/skill writes. New sub-agents default to approval-required (can be changed per profile via default_runtime_mode to auto-accept-edits or full-access, and chosen freely for each launch); full-access is additionally gated by Hermes's pre_tool_call approval hook. Pending sub-agent approvals are surfaced in the desktop UI with amber alerts and inline Approve/Deny actions."
+description: "Bridge Hermes Agent to locally installed coding-agent CLIs (Pi, Antigravity, Claude Code, Codex, OpenCode, and more) through the local T3 Code service on loopback (127.0.0.1/localhost/::1), with live model/thinking control, per-agent-profile enable and default_runtime_mode configuration, visible read-only distillation proposals, and no automatic memory/skill writes. Factory default runtime mode is approval-required (changeable per profile via default_runtime_mode to auto-accept-edits or full-access, and chosen freely for each launch); full-access is additionally gated by Hermes's pre_tool_call approval hook. Pending sub-agent approvals are surfaced in the desktop UI with amber alerts and inline Approve/Deny actions, and a background watcher can post approval cards and completion notices into the Hermes conversation via conversation.cards (post_card) and allow_gateway_injection (inject_message), with registry notices as fallback."
 author: wangyier999
 license: MIT
 homepage: https://github.com/wangyier999/T3Agents
 requires_hermes: ">=1.0.0"
 tags: [t3, t3-code, subagents, cli, desktop]
+capabilities:
+  - conversation.cards
 provides_tools:
   - local_t3_cleanup
   - local_t3_configure
@@ -44,3 +46,23 @@ config_schema:
     required: false
     label: "T3 bearer token (optional)"
     description: "Optional profile-scoped token read via Hermes get_secret; prefer automatic local t3 auth session issue."
+  notify_completions:
+    type: bool
+    default: true
+    label: "Notify main conversation when sub-agents finish"
+    description: "When on, the background watcher injects a visible completion notice (or one combined batch notice) into the originating Hermes conversation and records fallback notices in the registry."
+  batch_join_window_seconds:
+    type: int
+    default: 10
+    label: "Batch join window (seconds)"
+    description: "Time window used to group sub-agents dispatched with the same batch identifier before summarizing the batch."
+  watcher_poll_seconds:
+    type: int
+    default: 4
+    label: "Watcher poll interval (seconds)"
+    description: "How often the background watcher polls t3_thread_list and pending approvals while watched sub-agents are active. It sleeps at a low frequency when nothing is watched."
+  approval_chat_cards:
+    type: bool
+    default: true
+    label: "Post approval cards in the main conversation"
+    description: "When on, new pending sub-agent approvals are posted as Hermes conversation cards via ctx.post_card (requires the conversation.cards capability); otherwise they fall back to registry notices."
